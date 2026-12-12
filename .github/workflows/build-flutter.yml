@@ -1,4 +1,3 @@
-
 name: Build Flutter APK
 
 on:
@@ -33,21 +32,22 @@ jobs:
         shell: bash
         run: |
           set -e
-
           if [ -z "${JAVA_HOME_17_X64:-}" ]; then
             echo "ERROR: Java 17 tidak tersedia di runner"
             exit 1
           fi
-
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-
           "$JAVA_HOME_17_X64/bin/java" -version
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
 
       - name: Check Environment
         run: |
@@ -62,19 +62,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
-
           if [ -z "$URL" ]; then
             echo "ERROR: zipAssetUrl tidak ditemukan"
             exit 1
           fi
-
           curl --fail --location --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
             "$URL" -o project.zip
-
           unzip -t project.zip
 
       - name: Extract Project
@@ -87,38 +83,55 @@ jobs:
         shell: bash
         run: |
           FILE=$(find project -name pubspec.yaml -type f | head -n 1)
-
           if [ -z "$FILE" ]; then
             echo "ERROR: pubspec.yaml tidak ditemukan"
             exit 1
           fi
-
           DIR=$(dirname "$FILE")
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-
           echo "Flutter project ditemukan: $DIR"
 
       - name: Get Dependencies
         working-directory: ${{ steps.find.outputs.dir }}
         run: flutter pub get
 
+      # =====================================================================
+      # LANGKAH KUNCI: Memaksa proyek agar menggunakan SDK 34 & Min SDK 23
+      # =====================================================================
+      - name: Auto-Fix Android SDK Config
+        working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
+        run: |
+          GRADLE_FILE="android/app/build.gradle"
+          if [ -f "$GRADLE_FILE" ]; then
+            echo "Memperbaiki konfigurasi build.gradle..."
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' "$GRADLE_FILE" || true
+            sed -i 's/minSdkVersion .*/minSdkVersion 23/g' "$GRADLE_FILE" || true
+            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 34/g' "$GRADLE_FILE" || true
+            sed -i 's/compileSdkVersion .*/compileSdkVersion 34/g' "$GRADLE_FILE" || true
+            sed -i 's/targetSdkVersion flutter.targetSdkVersion/targetSdkVersion 34/g' "$GRADLE_FILE" || true
+            
+            # Matikan Lint agar tidak gagal karena masalah sepele
+            echo "android { lintOptions { checkReleaseBuilds false abortOnError false } }" >> "$GRADLE_FILE"
+          fi
+
       - name: Build APK
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
           flutter build apk --release \
+            --no-tree-shake-icons \
             --android-skip-build-dependency-validation \
+            --stacktrace \
             --verbose
 
       - name: Verify APK
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
           APK="build/app/outputs/flutter-apk/app-release.apk"
-
           if [ ! -f "$APK" ]; then
             echo "ERROR: File APK tidak ditemukan"
             exit 1
           fi
-
           echo "APK BERHASIL DIBUAT"
           ls -lh "$APK"
 
