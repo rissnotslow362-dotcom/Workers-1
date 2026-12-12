@@ -1,0 +1,86 @@
+name: Build Flutter or Android ZIP APK
+on:
+  workflow_dispatch:
+    inputs:
+      jobId: { description: Build job ID, required: true, type: string }
+      userId: { description: Telegram user ID, required: true, type: string }
+      payload: { description: JSON payload from bot, required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+
+      - name: Download and extract ZIP project
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c 'import json,os,subprocess; u=json.loads(os.environ["PAYLOAD"]).get("zipAssetUrl"); assert u,"ZIP build requires zipAssetUrl"; subprocess.run(["curl","-fL","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"-H","Accept: application/octet-stream",u,"-o","source.zip"],check=True)'
+          python3 -c 'import zipfile,pathlib; d=pathlib.Path("project").resolve(); d.mkdir(); z=zipfile.ZipFile("source.zip"); [(d/x.filename).resolve().relative_to(d) for x in z.infolist()]; z.extractall(d)'
+
+      - name: Detect project
+        id: project
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          b=Path("project"); ps=[b]+[x for x in b.rglob("*") if x.is_dir()]
+          f=next((p for p in ps if (p/"pubspec.yaml").is_file()),None)
+          a=next((p for p in ps if (p/"gradlew").is_file() or (p/"build.gradle").is_file() or (p/"build.gradle.kts").is_file()),None)
+          root=f or a
+          if not root: raise SystemExit("ZIP must contain pubspec.yaml or Android Gradle project")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as o:
+            o.write("kind="+("flutter" if f else "android")+"\n")
+            o.write("path="+str(root.resolve())+"\n")
+          PY
+
+      - name: Set up Flutter
+        if: steps.project.outputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+
+      - name: Build Flutter APK
+        if: steps.project.outputs.kind == 'flutter'
+        working-directory: ${{ steps.project.outputs.path }}
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          TYPE="$(python3 -c 'import json,os; print(json.loads(os.environ["PAYLOAD"]).get("buildType","release"))')"
+          if [ "$TYPE" = "debug" ]; then flutter build apk --debug; A="$(find build/app/outputs -name '*debug*.apk' -type f | head -1)"; else flutter build apk --release; A="$(find build/app/outputs -name '*release*.apk' -type f | head -1)"; fi
+          test -n "$A"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$A" "$GITHUB_WORKSPACE/output/app.apk"
+
+      - name: Build Android Gradle APK
+        if: steps.project.outputs.kind == 'android'
+        working-directory: ${{ steps.project.outputs.path }}
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+          TYPE="$(python3 -c 'import json,os; print(json.loads(os.environ["PAYLOAD"]).get("buildType","release"))')"
+          if [ -f ./gradlew ]; then chmod +x ./gradlew; G="./gradlew --no-daemon"; else G="gradle --no-daemon"; fi
+          if [ "$TYPE" = "debug" ]; then $G assembleDebug; else $G assembleRelease; fi
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          if [ "$TYPE" = "debug" ]; then A="$(find . -type f -name '*debug*.apk' | head -1)"; else A="$(find . -type f -name '*release*.apk' | head -1)"; fi
+          [ -n "$A" ] || A="$(find . -type f -name '*.apk' | head -1)"
+          test -n "$A"
+          cp "$A" "$GITHUB_WORKSPACE/output/app.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: output/app.apk
+          if-no-files-found: error
+          retention-days: 1
