@@ -1,125 +1,90 @@
-name: Build Android APK
+
+name: Build Flutter or Android ZIP APK
+
 on:
   workflow_dispatch:
     inputs:
-      jobId: { description: Build job ID, required: true, type: string }
-      userId: { description: Telegram user ID, required: true, type: string }
-      payload: { description: JSON payload from bot, required: true, type: string }
+      jobId:
+        description: "Build job ID"
+        required: true
+        type: string
+      userId:
+        description: "Telegram user ID"
+        required: true
+        type: string
+      payload:
+        description: "JSON payload from bot"
+        required: true
+        type: string
+
 permissions:
   contents: read
+
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: "17" }
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: "8.9" }
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Read payload
-        id: p
-        env:
-          PAYLOAD: ${{ inputs.payload }}
-        run: |
-          python3 -c 'import json,os; p=json.loads(os.environ["PAYLOAD"]); f=open(os.environ["GITHUB_OUTPUT"],"a"); f.write("url="+str(p.get("url") or "")+"\n"); f.write("app_name="+str(p.get("appName") or "My App").replace("\n"," ")[:80]+"\n"); f.write("build_type="+("debug" if p.get("buildType")=="debug" else "release")+"\n")'
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      - name: Generate WebView Android project
-        if: steps.p.outputs.url != ''
-        env:
-          TARGET_URL: ${{ steps.p.outputs.url }}
-          APP_NAME: ${{ steps.p.outputs.app_name }}
-        run: |
-          python3 - <<'PY'
-          import os, html
-          from pathlib import Path
-          from urllib.parse import urlparse
-          u=os.environ["TARGET_URL"].strip()
-          p=urlparse(u)
-          if p.scheme not in ("http","https") or not p.netloc: raise SystemExit("Invalid http/https URL")
-          n=html.escape(os.environ["APP_NAME"] or "My App")
-          r=Path("webview-project")
-          (r/"app/src/main/java/com/rissnotslow/webapp").mkdir(parents=True)
-          (r/"app/src/main/res/values").mkdir(parents=True)
-          (r/"settings.gradle").write_text("pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name='RissNotSlowWebView'\ninclude ':app'\n")
-          (r/"build.gradle").write_text("plugins { id 'com.android.application' version '8.7.3' apply false }\n")
-          (r/"gradle.properties").write_text("org.gradle.jvmargs=-Xmx3g\nandroid.useAndroidX=true\n")
-          (r/"app/build.gradle").write_text("""plugins { id 'com.android.application' }
-          android {
-            namespace 'com.rissnotslow.webapp'
-            compileSdk 35
-            defaultConfig { applicationId 'com.rissnotslow.webapp'; minSdk 23; targetSdk 35; versionCode 1; versionName '1.0' }
-            buildTypes { debug {}; release { signingConfig signingConfigs.debug; minifyEnabled false } }
-          }
-          """)
-          (r/"app/src/main/res/values/strings.xml").write_text('<?xml version="1.0"?><resources><string name="app_name">'+n+'</string></resources>')
-          (r/"app/src/main/AndroidManifest.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET"/>
-            <application android:label="@string/app_name" android:theme="@android:style/Theme.Material.Light.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true">
-                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
-              </activity>
-            </application>
-          </manifest>""")
-          ju=u.replace("\\","\\\\").replace('"','\\"')
-          java="""package com.rissnotslow.webapp;
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-          import android.webkit.WebChromeClient;
-          public class MainActivity extends Activity {
-            @Override public void onCreate(Bundle b) {
-              super.onCreate(b);
-              WebView w=new WebView(this);
-              w.getSettings().setJavaScriptEnabled(true);
-              w.getSettings().setDomStorageEnabled(true);
-              w.setWebViewClient(new WebViewClient());
-              w.setWebChromeClient(new WebChromeClient());
-              setContentView(w);
-              w.loadUrl("__URL__");
-            }
-          }""".replace("__URL__",ju)
-          (r/"app/src/main/java/com/rissnotslow/webapp/MainActivity.java").write_text(java)
-          PY
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
 
-      - name: Download ZIP project
-        if: steps.p.outputs.url == ''
+      - name: Download project ZIP
         env:
           PAYLOAD: ${{ inputs.payload }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -c 'import json,os,subprocess; u=json.loads(os.environ["PAYLOAD"]).get("zipAssetUrl"); assert u,"Missing zipAssetUrl"; subprocess.run(["curl","-fL","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"-H","Accept: application/octet-stream",u,"-o","source.zip"],check=True)'
-          python3 -c 'import zipfile,pathlib; d=pathlib.Path("project").resolve(); d.mkdir(); z=zipfile.ZipFile("source.zip"); [(d/x.filename).resolve().relative_to(d) for x in z.infolist()]; z.extractall(d)'
+          ASSET_URL=$(echo "$PAYLOAD" | jq -r '.assetApiUrl // empty')
+
+          if [ -z "$ASSET_URL" ]; then
+            echo "ERROR: assetApiUrl tidak ditemukan!"
+            exit 1
+          fi
+
+          curl -fL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            "$ASSET_URL" \
+            -o project.zip
+
+      - name: Extract project ZIP
+        run: |
+          mkdir -p project
+          unzip -q project.zip -d project
 
       - name: Locate Android project
-        if: steps.p.outputs.url == ''
         id: project
         run: |
-          python3 -c 'from pathlib import Path; import os; b=Path("project"); p=next((x for x in [b]+[y for y in b.rglob("*") if y.is_dir()] if (x/"gradlew").is_file() or (x/"build.gradle").is_file() or (x/"build.gradle.kts").is_file()),None); assert p,"No Android Gradle project in ZIP"; open(os.environ["GITHUB_OUTPUT"],"a").write("path="+str(p.resolve())+"\n")'
+          GRADLE_FILE=$(find project -name gradlew -type f | head -n 1)
+
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "ERROR: File gradlew tidak ditemukan!"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          chmod +x "$GRADLE_FILE"
 
       - name: Build APK
-        env:
-          URL_MODE: ${{ steps.p.outputs.url != '' }}
-          PROJECT_PATH: ${{ steps.project.outputs.path }}
-          BUILD_TYPE: ${{ steps.p.outputs.build_type }}
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          set -euo pipefail
-          if [ "$URL_MODE" = "true" ]; then cd webview-project; else cd "$PROJECT_PATH"; fi
-          if [ -f ./gradlew ]; then chmod +x ./gradlew; G="./gradlew --no-daemon"; else G="gradle --no-daemon"; fi
-          if [ "$BUILD_TYPE" = "debug" ]; then $G assembleDebug; else $G assembleRelease; fi
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          if [ "$BUILD_TYPE" = "debug" ]; then A="$(find . -type f -name '*debug*.apk' | head -1)"; else A="$(find . -type f -name '*release*.apk' | head -1)"; fi
-          [ -n "$A" ] || A="$(find . -type f -name '*.apk' | head -1)"
-          test -n "$A"
-          cp "$A" "$GITHUB_WORKSPACE/output/app.apk"
+          ./gradlew --no-daemon assembleDebug
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
-          path: output/app.apk
+          path: |
+            ${{ steps.project.outputs.dir }}/**/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 1
