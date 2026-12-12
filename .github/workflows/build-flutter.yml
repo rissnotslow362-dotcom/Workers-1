@@ -1,57 +1,84 @@
-name: Build Flutter APK (Fallback Worker)
+
+name: Build Flutter APK
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: 'Job ID from Bot'
+        description: Build job ID
         required: true
+        type: string
       userId:
-        description: 'User ID'
+        description: Telegram user ID
         required: true
+        type: string
       payload:
-        description: 'Build Payload (JSON)'
+        description: Build payload JSON
         required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
-          java-version: '17'
+          distribution: temurin
+          java-version: "17"
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.22.0'
-          channel: 'stable'
+          channel: stable
 
-      - name: Prepare Project
+      - name: Download Project
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Payload contains URL or file info
-          # For URL mode:
-          URL=$(echo '${{ github.event.inputs.payload }}' | jq -r '.url')
-          if [ "$URL" != "null" ]; then
-            wget -O project.zip "$URL"
-            unzip project.zip -d project
-            cd project
+          URL=$(echo "$PAYLOAD" | jq -r '.assetApiUrl // empty')
+          if [ -z "$URL" ]; then
+            echo "ERROR: assetApiUrl tidak ditemukan"
+            exit 1
           fi
+          curl -fL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            "$URL" -o project.zip
 
-      - name: Build APK
+      - name: Extract Project
         run: |
-          cd project
-          flutter clean
+          mkdir project
+          unzip -q project.zip -d project
+
+      - name: Find Flutter Project
+        id: find
+        run: |
+          FILE=$(find project -name pubspec.yaml -type f | head -n 1)
+          if [ -z "$FILE" ]; then
+            echo "ERROR: pubspec.yaml tidak ditemukan"
+            exit 1
+          fi
+          DIR=$(dirname "$FILE")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build Flutter APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
           flutter pub get
           flutter build apk --release
 
-      - name: Upload Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ github.event.inputs.jobId }}
-          path: project/build/app/outputs/flutter-apk/app-release.apk
+          name: apk-${{ inputs.jobId }}
+          path: ${{ steps.find.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 1
