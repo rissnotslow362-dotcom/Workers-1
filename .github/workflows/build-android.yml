@@ -1,92 +1,53 @@
-
-name: Build Android APK
+name: Build Flutter APK
 
 on:
-  workflow_dispatch:
-    inputs:
-      jobId:
-        description: Build job ID
-        required: true
-        type: string
-      userId:
-        description: Telegram user ID
-        required: true
-        type: string
-      payload:
-        description: Build payload JSON
-        required: true
-        type: string
-
-permissions:
-  contents: read
+  push:
+    branches: [ main, master ] # Sesuaikan dengan nama branch utama Anda
+  workflow_dispatch: # Memungkinkan menjalankan build secara manual dari tab Actions
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: "17"
+          java-version: '17'
+          distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          channel: 'stable'
+          cache: true
 
-      - name: Download Project
-        env:
-          PAYLOAD: ${{ inputs.payload }}
-          GH_TOKEN: ${{ github.token }}
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Decode keystore
         run: |
-          URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/upload-keystore.jks
 
-          if [ -z "$URL" ]; then
-            echo "ERROR: zipAssetUrl tidak ditemukan"
-            exit 1
-          fi
-
-          curl -fL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$URL" -o project.zip
-
-      - name: Extract Project
+      - name: Create key.properties
         run: |
-          mkdir -p project
-          unzip -q project.zip -d project
+          cat > android/key.properties << EOF
+          storePassword=${{ secrets.STORE_PASSWORD }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          storeFile=upload-keystore.jks
+          EOF
 
-      - name: Find Android Project
-        id: find
-        run: |
-          FILE=$(find project -name gradlew -type f | head -n 1)
-
-          if [ -z "$FILE" ]; then
-            echo "ERROR: gradlew tidak ditemukan"
-            exit 1
-          fi
-
-          DIR=$(dirname "$FILE")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          chmod +x "$FILE"
-
-      - name: Build APK
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          ./gradlew --no-daemon assembleDebug
+      - name: Build release APK
+        run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.jobId }}
-          path: ${{ steps.find.outputs.dir }}/**/build/outputs/apk/**/*.apk
-          if-no-files-found: error
-          retention-days: 1
+          name: release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7
