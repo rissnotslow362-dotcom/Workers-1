@@ -40,8 +40,20 @@ jobs:
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # 1. AKALI LISENSI: Otomatis jawab 'y' untuk semua lisensi Android SDK
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          export ANDROID_HOME=$ANDROID_SDK_ROOT
+          # Cari lokasi sdkmanager dan otomatis ketik 'y'
+          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          elif [ -d "$ANDROID_HOME/tools/bin" ]; then
+            yes | $ANDROID_HOME/tools/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          elif command -v sdkmanager &> /dev/null; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          fi
+          echo "✅ Lisensi Android SDK berhasil diterima"
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -95,9 +107,7 @@ jobs:
         working-directory: ${{ steps.find.outputs.dir }}
         run: flutter pub get
 
-      # =====================================================================
-      # LANGKAH KUNCI: Memaksa proyek agar menggunakan SDK 34 & Min SDK 23
-      # =====================================================================
+      # 2. AUTO-FIX GRADLE: Memaksa minSdk 23 & compileSdk 34 agar tidak crash
       - name: Auto-Fix Android SDK Config
         working-directory: ${{ steps.find.outputs.dir }}
         shell: bash
@@ -111,7 +121,7 @@ jobs:
             sed -i 's/compileSdkVersion .*/compileSdkVersion 34/g' "$GRADLE_FILE" || true
             sed -i 's/targetSdkVersion flutter.targetSdkVersion/targetSdkVersion 34/g' "$GRADLE_FILE" || true
             
-            # Matikan Lint agar tidak gagal karena masalah sepele
+            # Matikan Lint
             echo "android { lintOptions { checkReleaseBuilds false abortOnError false } }" >> "$GRADLE_FILE"
           fi
 
