@@ -23,8 +23,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -46,11 +47,13 @@ jobs:
           PAYLOAD: ${{ inputs.payload }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          URL=$(echo "$PAYLOAD" | jq -r '.assetApiUrl // empty')
+          URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
+
           if [ -z "$URL" ]; then
-            echo "ERROR: assetApiUrl tidak ditemukan"
+            echo "ERROR: zipAssetUrl tidak ditemukan"
             exit 1
           fi
+
           curl -fL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
@@ -58,17 +61,19 @@ jobs:
 
       - name: Extract Project
         run: |
-          mkdir project
+          mkdir -p project
           unzip -q project.zip -d project
 
       - name: Find Android Project
         id: find
         run: |
           FILE=$(find project -name gradlew -type f | head -n 1)
+
           if [ -z "$FILE" ]; then
             echo "ERROR: gradlew tidak ditemukan"
             exit 1
           fi
+
           DIR=$(dirname "$FILE")
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
           chmod +x "$FILE"
