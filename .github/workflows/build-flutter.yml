@@ -23,31 +23,35 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Check Java
+      - name: Setup Java 17
+        shell: bash
         run: |
-          java -version
-          echo "JAVA_HOME=$JAVA_HOME"
+          set -e
+
+          if [ -z "${JAVA_HOME_17_X64:-}" ]; then
+            echo "ERROR: Java 17 tidak tersedia di runner"
+            exit 1
+          fi
+
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+
+          "$JAVA_HOME_17_X64/bin/java" -version
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          cache: true
 
-      - name: Check Flutter
+      - name: Check Environment
         run: |
+          java -version
           flutter --version
           flutter doctor -v
 
@@ -91,13 +95,14 @@ jobs:
 
           DIR=$(dirname "$FILE")
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          echo "Flutter project: $DIR"
+
+          echo "Flutter project ditemukan: $DIR"
 
       - name: Get Dependencies
         working-directory: ${{ steps.find.outputs.dir }}
         run: flutter pub get
 
-      - name: Build Release APK
+      - name: Build APK
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
           flutter build apk --release \
@@ -110,13 +115,14 @@ jobs:
           APK="build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: APK tidak ditemukan"
+            echo "ERROR: File APK tidak ditemukan"
             exit 1
           fi
 
+          echo "APK BERHASIL DIBUAT"
           ls -lh "$APK"
 
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
