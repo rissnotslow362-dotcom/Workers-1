@@ -1,154 +1,38 @@
-name: Build Flutter APK
+name: Build Release APK
 
 on:
+  push:
+    branches: [ "main", "master" ]
   workflow_dispatch:
-    inputs:
-      jobId:
-        description: Build job ID
-        required: true
-        type: string
-      userId:
-        description: Telegram user ID
-        required: true
-        type: string
-      payload:
-        description: Build payload JSON
-        required: true
-        type: string
-
-permissions:
-  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        shell: bash
-        run: |
-          set -e
-          if [ -z "${JAVA_HOME_17_X64:-}" ]; then
-            echo "ERROR: Java 17 tidak tersedia di runner"
-            exit 1
-          fi
-          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          "$JAVA_HOME_17_X64/bin/java" -version
-
-      # 1. AKALI LISENSI: Otomatis jawab 'y' untuk semua lisensi Android SDK
-      - name: Accept Android SDK Licenses
-        shell: bash
-        run: |
-          export ANDROID_HOME=$ANDROID_SDK_ROOT
-          # Cari lokasi sdkmanager dan otomatis ketik 'y'
-          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
-            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
-          elif [ -d "$ANDROID_HOME/tools/bin" ]; then
-            yes | $ANDROID_HOME/tools/bin/sdkmanager --licenses > /dev/null 2>&1 || true
-          elif command -v sdkmanager &> /dev/null; then
-            yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          fi
-          echo "✅ Lisensi Android SDK berhasil diterima"
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          channel: 'stable'
           cache: true
 
-      - name: Check Environment
-        run: |
-          java -version
-          flutter --version
-          flutter doctor -v
-
-      - name: Download Project ZIP
-        env:
-          PAYLOAD: ${{ inputs.payload }}
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
-          if [ -z "$URL" ]; then
-            echo "ERROR: zipAssetUrl tidak ditemukan"
-            exit 1
-          fi
-          curl --fail --location --retry 3 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$URL" -o project.zip
-          unzip -t project.zip
-
-      - name: Extract Project
-        run: |
-          mkdir -p project
-          unzip -q project.zip -d project
-
-      - name: Find Flutter Project
-        id: find
-        shell: bash
-        run: |
-          FILE=$(find project -name pubspec.yaml -type f | head -n 1)
-          if [ -z "$FILE" ]; then
-            echo "ERROR: pubspec.yaml tidak ditemukan"
-            exit 1
-          fi
-          DIR=$(dirname "$FILE")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          echo "Flutter project ditemukan: $DIR"
-
       - name: Get Dependencies
-        working-directory: ${{ steps.find.outputs.dir }}
         run: flutter pub get
 
-      # 2. AUTO-FIX GRADLE: Memaksa minSdk 23 & compileSdk 34 agar tidak crash
-      - name: Auto-Fix Android SDK Config
-        working-directory: ${{ steps.find.outputs.dir }}
-        shell: bash
-        run: |
-          GRADLE_FILE="android/app/build.gradle"
-          if [ -f "$GRADLE_FILE" ]; then
-            echo "Memperbaiki konfigurasi build.gradle..."
-            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' "$GRADLE_FILE" || true
-            sed -i 's/minSdkVersion .*/minSdkVersion 23/g' "$GRADLE_FILE" || true
-            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 34/g' "$GRADLE_FILE" || true
-            sed -i 's/compileSdkVersion .*/compileSdkVersion 34/g' "$GRADLE_FILE" || true
-            sed -i 's/targetSdkVersion flutter.targetSdkVersion/targetSdkVersion 34/g' "$GRADLE_FILE" || true
-            
-            # Matikan Lint
-            echo "android { lintOptions { checkReleaseBuilds false abortOnError false } }" >> "$GRADLE_FILE"
-          fi
-
       - name: Build APK
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          flutter build apk --release \
-            --no-tree-shake-icons \
-            --android-skip-build-dependency-validation \
-            --stacktrace \
-            --verbose
+        run: flutter build apk --release
 
-      - name: Verify APK
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          APK="build/app/outputs/flutter-apk/app-release.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: File APK tidak ditemukan"
-            exit 1
-          fi
-          echo "APK BERHASIL DIBUAT"
-          ls -lh "$APK"
-
-      - name: Upload APK
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.jobId }}
-          path: ${{ steps.find.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
-          retention-days: 7
+          name: release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
