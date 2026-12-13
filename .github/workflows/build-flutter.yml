@@ -51,38 +51,86 @@ jobs:
         with:
           cache-read-only: false
 
-      - name: Prepare build payload
+      - name: Download Flutter Project
         shell: bash
         env:
           BUILD_PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          mkdir -p source/extracted
+          echo "Reading build payload..."
 
-          echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
+          ZIP_URL=$(echo "$BUILD_PAYLOAD" | jq -r \
+            '.zipAssetUrl // .zip_url // .zipUrl // empty')
 
-          echo "Payload received."
+          BUILD_TYPE=$(echo "$BUILD_PAYLOAD" | jq -r \
+            '.buildType // .build_type // "release"')
 
-      - name: Locate Flutter project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          PROJECT="source/extracted"
-
-          if [ ! -f "$PROJECT/pubspec.yaml" ]; then
-            echo "::error::Flutter pubspec.yaml not found"
+          if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
+            echo "::error::ZIP download URL missing in payload"
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Build type: $BUILD_TYPE"
 
-      - name: Get Flutter dependencies
-        working-directory: source/extracted
+          mkdir -p project
+
+          echo "Downloading project ZIP..."
+
+          curl --fail \
+            --location \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 600 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$ZIP_URL" \
+            -o project.zip
+
+          if ! unzip -tq project.zip; then
+            echo "::error::Invalid project ZIP"
+            exit 1
+          fi
+
+          unzip -q project.zip -d project
+
+          echo "Project extracted successfully."
+
+      - name: Locate Flutter Project
         shell: bash
         run: |
           set -euo pipefail
+
+          echo "Searching for pubspec.yaml..."
+
+          PUBSPEC=$(find project \
+            -maxdepth 10 \
+            -type f \
+            -name pubspec.yaml \
+            -not -path '*/.dart_tool/*' \
+            | head -n 1)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::Flutter pubspec.yaml not found after extraction"
+            echo "Extracted files:"
+            find project -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Flutter project: $PROJECT_DIR"
+
+      - name: Get Flutter Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
 
           for attempt in 1 2 3; do
             echo "Flutter pub get attempt $attempt"
@@ -92,21 +140,21 @@ jobs:
             fi
 
             if [ "$attempt" -eq 3 ]; then
+              echo "::error::Flutter dependencies download failed"
               exit 1
             fi
 
             sleep 15
           done
 
-      - name: Configure Gradle network retry
+      - name: Configure Gradle Network
         shell: bash
         run: |
           set -euo pipefail
 
-          GRADLE_DIR="$HOME/.gradle"
-          mkdir -p "$GRADLE_DIR"
+          mkdir -p "$HOME/.gradle"
 
-          cat >> "$GRADLE_DIR/gradle.properties" <<'EOF'
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
           org.gradle.daemon=false
           org.gradle.parallel=true
           org.gradle.caching=true
@@ -114,40 +162,55 @@ jobs:
           systemProp.org.gradle.internal.http.connectionTimeout=120000
           systemProp.org.gradle.internal.http.socketTimeout=120000
           systemProp.org.gradle.internal.repository.max.retries=5
-          systemProp.org.gradle.internal.repository.initial.backoff=500
+          systemProp.org.gradle.internal.repository.initial.backoff=1000
           EOF
 
-      - name: Build release APK
-        working-directory: source/extracted
+      - name: Build Release APK
         shell: bash
         run: |
           set -euo pipefail
 
+          cd "$PROJECT_DIR"
+
           for attempt in 1 2 3; do
-            echo "Release build attempt $attempt"
+            echo "Release APK build attempt $attempt"
 
             if flutter build apk --release --no-pub -v; then
               break
             fi
 
             if [ "$attempt" -eq 3 ]; then
-              echo "::error::Release APK build failed after 3 attempts"
+              echo "::error::APK build failed after 3 attempts"
               exit 1
             fi
 
-            echo "Waiting before retry..."
+            echo "Retrying build in 20 seconds..."
             sleep 20
           done
 
-          if [ ! -f build/app/outputs/flutter-apk/app-release.apk ]; then
-            echo "::error::APK output not found"
+          APK=$(find build/app/outputs/flutter-apk \
+            -maxdepth 1 \
+            -type f \
+            -name '*release*.apk' \
+            | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not found"
             exit 1
           fi
 
-      - name: Upload APK artifact
+          mkdir -p "$GITHUB_WORKSPACE/output"
+
+          cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
+
+          echo "APK_PATH=$GITHUB_WORKSPACE/output/app-release.apk" >> "$GITHUB_ENV"
+
+          echo "APK build successful."
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-apk-${{ github.run_id }}
-          path: source/extracted/build/app/outputs/flutter-apk/app-release.apk
+          name: apk-${{ inputs.jobId }}
+          path: output/app-release.apk
           if-no-files-found: error
           retention-days: 7
