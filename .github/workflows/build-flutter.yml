@@ -1,24 +1,88 @@
 name: Build Flutter APK
 
-run-name: Build job-${{ inputs.job_id }}
+run-name: Build job-${{ inputs.job_id || inputs.jobId || inputs.id || inputs.run_id || inputs.build_id || github.run_id }}
 
 on:
   workflow_dispatch:
     inputs:
       job_id:
-        description: "ID job"
+        description: "job_id"
         required: false
-        default: "manual"
+        default: ""
+      jobId:
+        description: "jobId"
+        required: false
+        default: ""
+      id:
+        description: "id"
+        required: false
+        default: ""
+      run_id:
+        description: "run_id"
+        required: false
+        default: ""
+      build_id:
+        description: "build_id"
+        required: false
+        default: ""
       source_url:
-        description: "URL zip proyek (opsional)"
+        description: "source_url"
+        required: false
+        default: ""
+      url:
+        description: "url"
+        required: false
+        default: ""
+      zip_url:
+        description: "zip_url"
+        required: false
+        default: ""
+      download_url:
+        description: "download_url"
         required: false
         default: ""
       app_name:
-        description: "Nama aplikasi (opsional)"
+        description: "app_name"
+        required: false
+        default: ""
+      name:
+        description: "name"
+        required: false
+        default: ""
+      package_name:
+        description: "package_name"
+        required: false
+        default: ""
+      package:
+        description: "package"
+        required: false
+        default: ""
+      version:
+        description: "version"
+        required: false
+        default: ""
+      base:
+        description: "base"
+        required: false
+        default: ""
+      worker:
+        description: "worker"
         required: false
         default: ""
       chat_id:
-        description: "Chat ID Telegram (opsional, default dari secret)"
+        description: "chat_id"
+        required: false
+        default: ""
+      telegram_chat_id:
+        description: "telegram_chat_id"
+        required: false
+        default: ""
+      user_id:
+        description: "user_id"
+        required: false
+        default: ""
+      message_id:
+        description: "message_id"
         required: false
         default: ""
 
@@ -32,10 +96,10 @@ jobs:
     timeout-minutes: 45
     env:
       TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TG_CHAT: ${{ inputs.chat_id != '' && inputs.chat_id || secrets.TELEGRAM_CHAT_ID }}
-      JOB_ID: ${{ inputs.job_id }}
-      APP_NAME: ${{ inputs.app_name }}
-      SOURCE_URL: ${{ inputs.source_url }}
+      TG_CHAT: ${{ inputs.chat_id || inputs.telegram_chat_id || inputs.user_id || secrets.TELEGRAM_CHAT_ID }}
+      JOB_ID: ${{ inputs.job_id || inputs.jobId || inputs.id || inputs.run_id || inputs.build_id || github.run_id }}
+      APP_NAME: ${{ inputs.app_name || inputs.name }}
+      SOURCE_URL: ${{ inputs.source_url || inputs.url || inputs.zip_url || inputs.download_url }}
 
     steps:
       - name: Checkout
@@ -52,7 +116,7 @@ jobs:
             unzip -q src.zip -d extracted
           elif [ -z "$(ls -A extracted 2>/dev/null)" ]; then
             ZIP=$(ls ./*.zip uploads/*.zip 2>/dev/null | head -n1 || true)
-            [ -n "$ZIP" ] || { echo "Tidak ada source (source_url kosong, extracted/ kosong, tidak ada zip)"; exit 1; }
+            [ -n "$ZIP" ] || { echo "Tidak ada source (URL kosong, extracted/ kosong, tidak ada zip)"; exit 1; }
             unzip -q "$ZIP" -d extracted
           fi
           PUB=$(find extracted -name pubspec.yaml -not -path "*/.*" | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
@@ -82,7 +146,6 @@ jobs:
           import re, sys, pathlib
           root = pathlib.Path(sys.argv[1])
 
-          # 1) gradle.properties: opt-out DSL baru AGP 9 agar sintaks lama tetap jalan
           props = root / "android" / "gradle.properties"
           props.parent.mkdir(parents=True, exist_ok=True)
           text = props.read_text() if props.exists() else ""
@@ -101,7 +164,6 @@ jobs:
                   text += ("" if text.endswith("\n") or not text else "\n") + f"{k}={v}\n"
           props.write_text(text)
 
-          # 2) kotlinOptions { jvmTarget } -> kotlin { compilerOptions { jvmTarget } }
           block = ("\nkotlin {\n    compilerOptions {\n"
                    "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)\n"
                    "    }\n}\n")
@@ -151,7 +213,7 @@ jobs:
       - name: Simpan Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.job_id }}
+          name: apk-${{ github.run_id }}
           path: ${{ steps.apk.outputs.file }}
           retention-days: 7
 
