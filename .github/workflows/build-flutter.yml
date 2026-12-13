@@ -57,11 +57,9 @@ jobs:
           ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
           WEBSITE_URL=$(echo "$PAYLOAD" | jq -r '.url // .websiteUrl // .webUrl // empty')
           BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // "release"')
-          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // "My App"')
+          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // "my_app"')
 
           if [ -n "$ZIP_URL" ]; then
-            echo "ZIP project detected."
-
             curl -fL \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/octet-stream" \
@@ -82,8 +80,6 @@ jobs:
             PROJECT_DIR=$(dirname "$PUBSPEC")
 
           elif [ -n "$WEBSITE_URL" ]; then
-            echo "Website URL detected: $WEBSITE_URL"
-
             PROJECT_DIR="$GITHUB_WORKSPACE/flutter-project"
 
             PROJECT_NAME=$(echo "$APP_NAME" \
@@ -96,12 +92,13 @@ jobs:
               "$PROJECT_DIR"
 
             cd "$PROJECT_DIR"
-
             flutter pub add webview_flutter
 
             cat > lib/main.dart <<'DART'
           import 'package:flutter/material.dart';
           import 'package:webview_flutter/webview_flutter.dart';
+
+          const websiteUrl = String.fromEnvironment('WEB_URL');
 
           void main() {
             runApp(const MyApp());
@@ -114,7 +111,7 @@ jobs:
             Widget build(BuildContext context) {
               final controller = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
-                ..loadRequest(Uri.parse(const String.fromEnvironment('WEB_URL')));
+                ..loadRequest(Uri.parse(websiteUrl));
 
               return MaterialApp(
                 debugShowCheckedModeBanner: false,
@@ -134,8 +131,7 @@ jobs:
             echo "website_url=$WEBSITE_URL" >> "$GITHUB_OUTPUT"
 
           else
-            echo "ERROR: No ZIP asset URL or website URL found in payload."
-            echo "Payload: $PAYLOAD"
+            echo "ERROR: No ZIP asset URL or website URL found."
             exit 1
           fi
 
@@ -148,21 +144,8 @@ jobs:
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "build_args=$BUILD_ARGS" >> "$GITHUB_OUTPUT"
 
-      - name: Configure website URL
-        if: steps.prepare.outputs.website_url != ''
-        shell: bash
-        env:
-          WEBSITE_URL: ${{ steps.prepare.outputs.website_url }}
-        run: |
-          set -e
-          cd "${{ steps.prepare.outputs.project_dir }}"
-
-          sed -i \
-            "s|Uri.parse(const String.fromEnvironment('WEB_URL'))|Uri.parse('${WEBSITE_URL}')|" \
-            lib/main.dart
-
-      - name: Build APK using Flutter action
-        id: flutter-build
+      - name: Build Flutter APK
+        if: steps.prepare.outputs.website_url == ''
         uses: ./.github/actions/flutter-build
         with:
           flutter-version: "3.24.5"
@@ -171,3 +154,21 @@ jobs:
           build-args: ${{ steps.prepare.outputs.build_args }}
           artifact-name: apk-${{ inputs.jobId }}
           working-directory: ${{ steps.prepare.outputs.project_dir }}
+
+      - name: Build Website APK
+        if: steps.prepare.outputs.website_url != ''
+        shell: bash
+        env:
+          WEBSITE_URL: ${{ steps.prepare.outputs.website_url }}
+        run: |
+          cd "${{ steps.prepare.outputs.project_dir }}"
+          flutter pub get
+          flutter build apk --release --dart-define=WEB_URL="$WEBSITE_URL"
+
+      - name: Upload Website APK
+        if: steps.prepare.outputs.website_url != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: ${{ steps.prepare.outputs.project_dir }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
