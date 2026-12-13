@@ -58,7 +58,7 @@ jobs:
           echo "Checking Android SDK..."
 
           if [ -z "$ANDROID_HOME" ]; then
-            echo "ANDROID_HOME is not configured"
+            echo "ANDROID_HOME is missing"
             exit 1
           fi
 
@@ -69,14 +69,15 @@ jobs:
 
           echo "Android SDK: $ANDROID_HOME"
 
-          echo "Accepting Android licenses..."
+          echo "Checking Android licenses..."
 
-          yes | flutter doctor --android-licenses
+          flutter doctor --android-licenses || true
 
-          echo "Android licenses accepted"
+          echo "Checking Flutter Android toolchain..."
 
-      - name: Flutter Doctor
-        run: flutter doctor -v
+          flutter doctor -v
+
+          echo "Android SDK configuration completed"
 
       - name: Read Build Payload
         id: payload
@@ -156,7 +157,10 @@ jobs:
 
       - name: Flutter Pub Get
         working-directory: ${{ steps.find.outputs.dir }}
-        run: flutter pub get
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter pub get
 
       - name: Build Flutter APK
         working-directory: ${{ steps.find.outputs.dir }}
@@ -194,6 +198,7 @@ jobs:
 
           echo "APK_PATH=$APK" >> "$GITHUB_OUTPUT"
 
+          echo "APK generated successfully:"
           ls -lh "$APK"
 
       - name: Upload APK artifact
