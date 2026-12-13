@@ -1,21 +1,21 @@
 
-name: Web to APK Build
+name: Build Android APK
 
 run-name: Build ${{ inputs.jobId }}
 
-"on":
+on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: "Build job ID"
+        description: "Build Job ID"
         required: true
         type: string
       userId:
-        description: "Telegram user ID"
+        description: "Telegram User ID"
         required: true
         type: string
       payload:
-        description: "JSON payload from bot"
+        description: "Build Payload JSON"
         required: true
         type: string
 
@@ -23,38 +23,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: web2apk-${{ inputs.jobId }}
+  group: android-${{ inputs.jobId }}
   cancel-in-progress: false
 
 jobs:
   build:
+    name: Build Website APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
-    env:
-      JOB_ID: ${{ inputs.jobId }}
-      USER_ID: ${{ inputs.userId }}
-      PAYLOAD: ${{ inputs.payload }}
-
     steps:
-      - name: Parse payload
-        id: data
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "$PAYLOAD" | jq -e 'type == "object"' >/dev/null
-
-          WEB_URL=$(echo "$PAYLOAD" | jq -r '.url // .web_url // .webUrl // empty')
-          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // .app_name // .name // "Web2APK"')
-
-          if [[ ! "$WEB_URL" =~ ^https?:// ]]; then
-            echo "::error::URL website tidak valid atau tidak ditemukan."
-            exit 1
-          fi
-
-          echo "web_url=$WEB_URL" >> "$GITHUB_OUTPUT"
-          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -68,141 +48,182 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Create Flutter project
-        run: flutter create --org com.wizz.web2apk --project-name web2apk_app webapp
-
-      - name: Add WebView dependency
-        working-directory: webapp
-        run: flutter pub add webview_flutter
-
-      - name: Configure Android internet permission
-        working-directory: webapp
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path("android/app/src/main/AndroidManifest.xml")
-          s = p.read_text(encoding="utf-8")
-          permission = '<uses-permission android:name="android.permission.INTERNET"/>'
-
-          if permission not in s:
-              s = s.replace("<application", permission + "\n    <application", 1)
-
-          p.write_text(s, encoding="utf-8")
-          PY
-
-      - name: Create WebView application
-        working-directory: webapp
+      - name: Read build payload
+        id: data
+        shell: bash
         env:
-          WEB_URL: ${{ steps.data.outputs.web_url }}
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+
+          URL=$(echo "$PAYLOAD" | jq -r '.url // .web_url // .webUrl // empty')
+          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // .app_name // .name // "My App"')
+
+          if [ -z "$URL" ]; then
+            echo "ERROR: Website URL tidak ditemukan."
+            exit 1
+          fi
+
+          if [[ ! "$URL" =~ ^https?:// ]]; then
+            echo "ERROR: URL harus menggunakan http:// atau https://"
+            exit 1
+          fi
+
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Website: $URL"
+          echo "App name: $APP_NAME"
+
+      - name: Create Flutter WebView project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          flutter create \
+            --platforms=android \
+            --org com.web2apk \
+            web2apk
+
+          cd web2apk
+
+          flutter pub add webview_flutter
+
+      - name: Configure Android application
+        shell: bash
+        env:
           APP_NAME: ${{ steps.data.outputs.app_name }}
         run: |
-          cat > lib/main.dart <<'EOF'
+          set -euo pipefail
+
+          cd web2apk
+
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          # Add internet permission if not already present.
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\
+          <application#' "$MANIFEST"
+          fi
+
+          # Allow HTTP websites as well as HTTPS.
+          sed -i 's#<application#<application android:usesCleartextTraffic="true"#' "$MANIFEST"
+
+          # Set application label safely.
+          SAFE_NAME=$(echo "$APP_NAME" | sed 's/"/\\"/g')
+          sed -i "s/android:label=\"[^\"]*\"/android:label=\"$SAFE_NAME\"/" "$MANIFEST"
+
+      - name: Create WebView application
+        shell: bash
+        env:
+          WEBSITE_URL: ${{ steps.data.outputs.url }}
+        run: |
+          set -euo pipefail
+
+          cd web2apk
+
+          cat > lib/main.dart <<'DART'
           import 'package:flutter/material.dart';
           import 'package:webview_flutter/webview_flutter.dart';
 
-          const webUrl = String.fromEnvironment('WEB_URL');
-          const appName = String.fromEnvironment('APP_NAME');
-
-          void main() => runApp(const MyApp());
-
-          class MyApp extends StatelessWidget {
-            const MyApp({super.key});
-
-            @override
-            Widget build(BuildContext context) {
-              return MaterialApp(
-                title: appName,
-                debugShowCheckedModeBanner: false,
-                theme: ThemeData(useMaterial3: true),
-                home: const WebScreen(),
-              );
-            }
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const Web2ApkApp());
           }
 
-          class WebScreen extends StatefulWidget {
-            const WebScreen({super.key});
+          class Web2ApkApp extends StatefulWidget {
+            const Web2ApkApp({super.key});
 
             @override
-            State<WebScreen> createState() => _WebScreenState();
+            State<Web2ApkApp> createState() => _Web2ApkAppState();
           }
 
-          class _WebScreenState extends State<WebScreen> {
+          class _Web2ApkAppState extends State<Web2ApkApp> {
             late final WebViewController controller;
+            bool loading = true;
 
             @override
             void initState() {
               super.initState();
+
               controller = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
                 ..setNavigationDelegate(
                   NavigationDelegate(
-                    onWebResourceError: (error) {
-                      debugPrint('WebView error: ${error.description}');
+                    onPageStarted: (_) {
+                      if (mounted) {
+                        setState(() => loading = true);
+                      }
+                    },
+                    onPageFinished: (_) {
+                      if (mounted) {
+                        setState(() => loading = false);
+                      }
                     },
                   ),
                 )
-                ..loadRequest(Uri.parse(webUrl));
+                ..loadRequest(Uri.parse(
+                  const String.fromEnvironment(
+                    'WEBSITE_URL',
+                    defaultValue: 'https://example.com',
+                  ),
+                ));
             }
 
             @override
             Widget build(BuildContext context) {
-              return Scaffold(
-                body: SafeArea(
-                  child: WebViewWidget(controller: controller),
+              return MaterialApp(
+                debugShowCheckedModeBanner: false,
+                home: Scaffold(
+                  body: SafeArea(
+                    child: Stack(
+                      children: [
+                        WebViewWidget(controller: controller),
+                        if (loading)
+                          const LinearProgressIndicator(),
+                      ],
+                    ),
+                  ),
                 ),
               );
             }
           }
-          EOF
+          DART
 
-      - name: Set application name
-        working-directory: webapp
+          # Inject URL at compile time.
+          sed -i "s#const String.fromEnvironment(#const String.fromEnvironment(#" lib/main.dart
+
+      - name: Build release APK
+        working-directory: web2apk
         env:
-          APP_NAME: ${{ steps.data.outputs.app_name }}
+          WEBSITE_URL: ${{ steps.data.outputs.url }}
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from xml.sax.saxutils import escape
+          set -euo pipefail
 
-          p = "android/app/src/main/AndroidManifest.xml"
-          with open(p, encoding="utf-8") as f:
-              content = f.read()
+          flutter pub get
 
-          label = escape(os.environ["APP_NAME"])
-          content, count = re.subn(
-              r'android:label="[^"]*"',
-              'android:label="' + label + '"',
-              content,
-              count=1
-          )
+          flutter build apk \
+            --release \
+            --dart-define=WEBSITE_URL="$WEBSITE_URL"
 
-          if count == 0:
-              raise SystemExit("Android application label tidak ditemukan")
-
-          with open(p, "w", encoding="utf-8") as f:
-              f.write(content)
-          PY
-
-      - name: Flutter pub get
-        working-directory: webapp
-        run: flutter pub get
-
-      - name: Build APK
-        working-directory: webapp
-        env:
-          WEB_URL: ${{ steps.data.outputs.web_url }}
-          APP_NAME: ${{ steps.data.outputs.app_name }}
+      - name: Verify APK
+        shell: bash
         run: |
-          flutter build apk --release \
-            --dart-define=WEB_URL="$WEB_URL" \
-            --dart-define=APP_NAME="$APP_NAME"
+          set -euo pipefail
 
-      - name: Upload APK
+          APK="web2apk/build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK tidak ditemukan."
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
-          path: webapp/build/app/outputs/flutter-apk/*.apk
+          path: web2apk/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
