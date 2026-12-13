@@ -1,6 +1,8 @@
 
 name: Build Flutter APK
 
+run-name: Build ${{ inputs.jobId }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +21,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: flutter-${{ github.repository }}-${{ inputs.jobId }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -42,7 +48,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Download Flutter Project ZIP
+      - name: Download Project ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           PAYLOAD_JSON: ${{ inputs.payload }}
@@ -50,36 +56,32 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Parsing build payload..."
-
           ZIP_URL=$(echo "$PAYLOAD_JSON" | jq -r \
             '.zipAssetUrl // .zip_url // empty')
 
           if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "ERROR: ZIP URL tidak ditemukan dalam payload."
+            echo "ERROR: ZIP URL tidak ditemukan."
             exit 1
           fi
 
-          echo "Downloading project ZIP..."
+          mkdir -p extracted
 
           curl -fL \
             --retry 3 \
-            --retry-delay 2 \
+            --retry-delay 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
             "$ZIP_URL" \
             -o project.zip
 
           if [ ! -s project.zip ]; then
-            echo "ERROR: ZIP kosong atau gagal diunduh."
+            echo "ERROR: ZIP kosong."
             exit 1
           fi
 
-          mkdir -p extracted
-
           unzip -q project.zip -d extracted
 
-          echo "ZIP berhasil diekstrak."
+          echo "Project ZIP berhasil diekstrak."
 
       - name: Locate Flutter Project
         shell: bash
@@ -89,6 +91,7 @@ jobs:
           PUBSPEC=$(find extracted \
             -type f \
             -name pubspec.yaml \
+            -not -path '*/.dart_tool/*' \
             -print -quit)
 
           if [ -z "$PUBSPEC" ]; then
@@ -100,9 +103,9 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Flutter project: $PROJECT_DIR"
+          echo "Project ditemukan: $PROJECT_DIR"
 
-      - name: Fix Android Gradle Configuration
+      - name: Fix Android Gradle
         shell: bash
         run: |
           set -euo pipefail
@@ -120,6 +123,9 @@ jobs:
 
           root = Path("android")
 
+          agp = "9.1.1"
+          wrapper_version = "9.5.0"
+
           files = [
               root / "settings.gradle",
               root / "settings.gradle.kts",
@@ -128,16 +134,13 @@ jobs:
               root / "gradle/libs.versions.toml",
           ]
 
-          agp = "9.1.1"
-          kgp = "2.4.10"
-
           for file in files:
               if not file.exists():
                   continue
 
               content = file.read_text()
 
-              # Update Android Gradle Plugin declarations.
+              # Android Gradle Plugin declarations.
               content = re.sub(
                   r'(id\s*\(?\s*["\']com\.android\.(?:application|library)["\']'
                   r'\s*\)?\s*version\s*["\'])[^"\']+(["\'])',
@@ -145,7 +148,7 @@ jobs:
                   content
               )
 
-              # Update legacy Android Gradle Plugin classpath.
+              # Legacy AGP classpath.
               content = re.sub(
                   r'(com\.android\.tools\.build:gradle:)'
                   r'[\d.]+',
@@ -153,7 +156,7 @@ jobs:
                   content
               )
 
-              # Update AGP version catalog.
+              # Version catalog AGP.
               if file.name == "libs.versions.toml":
                   content = re.sub(
                       r'(?m)^(\s*agp\s*=\s*["\'])[^"\']+(["\'])',
@@ -161,62 +164,33 @@ jobs:
                       content
                   )
 
-              # Update Kotlin Android plugin if explicitly declared.
-              content = re.sub(
-                  r'(id\s*\(?\s*["\']org\.jetbrains\.kotlin\.android["\']'
-                  r'\s*\)?\s*version\s*["\'])[^"\']+(["\'])',
-                  lambda m: m.group(1) + kgp + m.group(2),
-                  content
-              )
-
-              # Update legacy Kotlin Gradle Plugin classpath.
-              content = re.sub(
-                  r'(org\.jetbrains\.kotlin:kotlin-gradle-plugin:)'
-                  r'[\d.]+',
-                  lambda m: m.group(1) + kgp,
-                  content
-              )
-
-              # Update Kotlin version catalog.
-              if file.name == "libs.versions.toml":
-                  content = re.sub(
-                      r'(?m)^(\s*kotlin\s*=\s*["\'])[^"\']+(["\'])',
-                      lambda m: m.group(1) + kgp + m.group(2),
-                      content
-                  )
-
               file.write_text(content)
+              print("Checked:", file)
 
-              print("Updated:", file)
-
-          # Update Gradle Wrapper.
           wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
 
           if not wrapper.exists():
-              raise SystemExit("ERROR: Gradle Wrapper properties tidak ditemukan.")
+              raise SystemExit("Gradle wrapper tidak ditemukan.")
 
           content = wrapper.read_text()
 
           content, count = re.subn(
-              r'distributionUrl=.*',
-              'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip',
+              r'(?m)^distributionUrl=.*$',
+              'distributionUrl=https\\://services.gradle.org/distributions/gradle-'
+              + wrapper_version + '-bin.zip',
               content
           )
 
           if count == 0:
-              raise SystemExit("ERROR: distributionUrl tidak ditemukan.")
+              raise SystemExit("distributionUrl tidak ditemukan.")
 
           wrapper.write_text(content)
 
-          print("Gradle Wrapper updated to 9.5.0")
-          print("Android Gradle Plugin target:", agp)
-          print("Kotlin Gradle Plugin target:", kgp)
+          print("AGP:", agp)
+          print("Gradle:", wrapper_version)
           PY
 
-          echo "Gradle configuration updated."
-
-      - name: Flutter Dependencies
-        working-directory: ${{ github.workspace }}
+      - name: Flutter Clean
         shell: bash
         run: |
           set -euo pipefail
@@ -224,9 +198,17 @@ jobs:
           cd "$PROJECT_DIR"
 
           flutter --version
-          flutter doctor -v
+          java -version
 
           flutter clean
+
+      - name: Get Flutter Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
           flutter pub get
 
       - name: Build APK Release
@@ -236,13 +218,11 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          flutter build apk \
-            --release \
-            --no-pub
+          flutter build apk --release
 
-          echo "APK build completed."
+          echo "APK build berhasil."
 
-      - name: Prepare APK Artifact
+      - name: Prepare APK
         shell: bash
         run: |
           set -euo pipefail
@@ -252,7 +232,7 @@ jobs:
           APK_DIR="$PROJECT_DIR/build/app/outputs/flutter-apk"
 
           if [ ! -d "$APK_DIR" ]; then
-            echo "ERROR: APK output directory tidak ditemukan."
+            echo "ERROR: APK directory tidak ditemukan."
             exit 1
           fi
 
@@ -262,12 +242,11 @@ jobs:
             -name "*.apk" \
             -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
 
-          if ! ls "$GITHUB_WORKSPACE/apk-output/"*.apk >/dev/null 2>&1; then
+          if ! compgen -G "$GITHUB_WORKSPACE/apk-output/*.apk" > /dev/null; then
             echo "ERROR: APK tidak berhasil dibuat."
             exit 1
           fi
 
-          echo "APK files:"
           ls -lh "$GITHUB_WORKSPACE/apk-output/"
 
       - name: Upload APK Artifact
@@ -282,9 +261,12 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo "## Flutter APK Build" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- User ID: ${{ inputs.userId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Worker: ${{ github.repository }}" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Flutter APK Build"
+            echo ""
+            echo "- Job ID: ${{ inputs.jobId }}"
+            echo "- User ID: ${{ inputs.userId }}"
+            echo "- Repository: ${{ github.repository }}"
+            echo "- Worker: ${{ github.workflow }}"
+            echo "- Status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
