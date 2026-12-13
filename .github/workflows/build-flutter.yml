@@ -44,6 +44,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.35.7"
           cache: true
 
       - name: Setup Gradle
@@ -72,6 +73,8 @@ jobs:
 
           mkdir -p project
 
+          echo "Downloading project archive..."
+
           HTTP_CODE=$(curl -sS -L \
             --retry 3 \
             --retry-all-errors \
@@ -94,7 +97,7 @@ jobs:
           fi
 
           if ! unzip -tq project.zip; then
-            echo "::error::Invalid ZIP archive"
+            echo "::error::Downloaded response is not a valid ZIP"
             exit 1
           fi
 
@@ -173,22 +176,17 @@ jobs:
 
           cd "$PROJECT_DIR"
 
+          echo "========== FLUTTER VERSION =========="
+          flutter --version
+
           echo "========== GRADLE WRAPPER =========="
 
-          if [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
-            cat android/gradle/wrapper/gradle-wrapper.properties
-          else
-            echo "::error::Gradle wrapper not found"
+          if [ ! -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "::error::Gradle wrapper properties not found"
             exit 1
           fi
 
-          echo "========== ANDROID GRADLE PROPERTIES =========="
-
-          if [ -f android/gradle.properties ]; then
-            cat android/gradle.properties
-          else
-            echo "No project gradle.properties"
-          fi
+          cat android/gradle/wrapper/gradle-wrapper.properties
 
           echo "========== ANDROID PLUGIN CONFIGURATION =========="
 
@@ -199,7 +197,7 @@ jobs:
             --include="*.gradle.kts" \
             --include="*.toml" || true
 
-          echo "Project Gradle configuration will not be upgraded."
+          echo "Project Android versions will be preserved."
 
       - name: Build Release APK
         shell: bash
@@ -214,7 +212,7 @@ jobs:
           echo "========== JAVA INFO =========="
           java -version
 
-          echo "========== BUILD CONFIGURATION =========="
+          echo "========== GRADLE CONFIGURATION =========="
           cat android/gradle/wrapper/gradle-wrapper.properties
 
           BUILD_SUCCESS=false
@@ -227,7 +225,6 @@ jobs:
             if flutter build apk \
               --release \
               --no-pub \
-              --android-skip-build-dependency-validation \
               -v 2>&1 | tee "/tmp/flutter-build-$attempt.log"; then
 
               BUILD_SUCCESS=true
@@ -259,7 +256,6 @@ jobs:
 
           if [ ! -f "$APK" ]; then
             echo "::error::Release APK not found"
-
             find build -type f -name "*.apk" || true
             exit 1
           fi
