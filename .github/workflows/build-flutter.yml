@@ -27,6 +27,7 @@ jobs:
 
       - name: Get Dependencies
         run: flutter pub get
+        # Langkah ini otomatis berjalan di root proyek setelah checkout
 
       - name: Build APK
         run: flutter build apk --release
