@@ -1,6 +1,8 @@
 
 name: Build Flutter APK
 
+run-name: Build ${{ inputs.jobId }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,10 +10,12 @@ on:
         description: Build job ID
         required: true
         type: string
+
       userId:
         description: Telegram user ID
         required: true
         type: string
+
       payload:
         description: Build payload JSON
         required: true
@@ -19,6 +23,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: flutter-build-${{ inputs.jobId }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,145 +38,172 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.50.3"
           channel: stable
-          cache: true
+          flutter-version: '3.50.3'
 
-      - name: Prepare project
-        id: prepare
+      - name: Configure Android SDK
         shell: bash
-        env:
-          PAYLOAD: ${{ inputs.payload }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/flutter-project"
+          echo "ANDROID_HOME=$ANDROID_HOME"
 
-          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
-          WEBSITE_URL=$(echo "$PAYLOAD" | jq -r '.url // .websiteUrl // .webUrl // empty')
-          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // "release"')
-          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // "my_app"')
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          if [ -n "$ZIP_URL" ]; then
-            curl -fL \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/octet-stream" \
-              "$ZIP_URL" \
-              -o "$RUNNER_TEMP/project.zip"
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+              -name sdkmanager -type f | head -n 1)"
+          fi
 
-            unzip -q "$RUNNER_TEMP/project.zip" \
-              -d "$GITHUB_WORKSPACE/flutter-project"
-
-            PUBSPEC=$(find "$GITHUB_WORKSPACE/flutter-project" \
-              -name pubspec.yaml -type f -print -quit)
-
-            if [ -z "$PUBSPEC" ]; then
-              echo "ERROR: pubspec.yaml not found in ZIP."
-              exit 1
-            fi
-
-            PROJECT_DIR=$(dirname "$PUBSPEC")
-
-          elif [ -n "$WEBSITE_URL" ]; then
-            PROJECT_DIR="$GITHUB_WORKSPACE/flutter-project"
-
-            PROJECT_NAME=$(echo "$APP_NAME" \
-              | tr '[:upper:]' '[:lower:]' \
-              | sed 's/[^a-z0-9_]/_/g')
-
-            flutter create \
-              --platforms=android \
-              --project-name="$PROJECT_NAME" \
-              "$PROJECT_DIR"
-
-            cd "$PROJECT_DIR"
-            flutter pub add webview_flutter
-
-            cat > lib/main.dart <<'DART'
-          import 'package:flutter/material.dart';
-          import 'package:webview_flutter/webview_flutter.dart';
-
-          const websiteUrl = String.fromEnvironment('WEB_URL');
-
-          void main() {
-            runApp(const MyApp());
-          }
-
-          class MyApp extends StatelessWidget {
-            const MyApp({super.key});
-
-            @override
-            Widget build(BuildContext context) {
-              final controller = WebViewController()
-                ..setJavaScriptMode(JavaScriptMode.unrestricted)
-                ..loadRequest(Uri.parse(websiteUrl));
-
-              return MaterialApp(
-                debugShowCheckedModeBanner: false,
-                home: Scaffold(
-                  body: SafeArea(
-                    child: WebViewWidget(controller: controller),
-                  ),
-                ),
-              );
-            }
-          }
-          DART
-
-            sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' \
-              android/app/src/main/AndroidManifest.xml
-
-            echo "website_url=$WEBSITE_URL" >> "$GITHUB_OUTPUT"
-
-          else
-            echo "ERROR: No ZIP asset URL or website URL found."
+          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
+            echo "Android sdkmanager not found"
             exit 1
           fi
 
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            BUILD_ARGS="apk --debug"
-          else
-            BUILD_ARGS="apk --release"
-          fi
+          yes | "$SDKMANAGER" --licenses || true
 
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "build_args=$BUILD_ARGS" >> "$GITHUB_OUTPUT"
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
 
-      - name: Build Flutter APK
-        if: steps.prepare.outputs.website_url == ''
-        uses: ./.github/actions/flutter-build
-        with:
-          flutter-version: "3.50.3"
-          flutter-channel: stable
-          java-version: "17"
-          build-args: ${{ steps.prepare.outputs.build_args }}
-          artifact-name: apk-${{ inputs.jobId }}
-          working-directory: ${{ steps.prepare.outputs.project_dir }}
+          yes | "$SDKMANAGER" --licenses
 
-      - name: Build Website APK
-        if: steps.prepare.outputs.website_url != ''
+      - name: Flutter Doctor
+        run: flutter doctor -v || true
+
+      - name: Read Build Payload
+        id: payload
         shell: bash
         env:
-          WEBSITE_URL: ${{ steps.prepare.outputs.website_url }}
+          BUILD_PAYLOAD: ${{ inputs.payload }}
         run: |
-          cd "${{ steps.prepare.outputs.project_dir }}"
-          flutter pub get
-          flutter build apk --release --dart-define=WEB_URL="$WEBSITE_URL"
+          set -euo pipefail
 
-      - name: Upload Website APK
-        if: steps.prepare.outputs.website_url != ''
+          ZIP_URL=$(echo "$BUILD_PAYLOAD" | jq -r \
+            '.zipAssetUrl // .zip_url // .zipUrl // empty')
+
+          BUILD_TYPE=$(echo "$BUILD_PAYLOAD" | jq -r \
+            '.buildType // .build_type // "release"')
+
+          if [ -z "$ZIP_URL" ]; then
+            echo "ZIP asset URL is missing"
+            exit 1
+          fi
+
+          if [[ "$BUILD_TYPE" != "release" && "$BUILD_TYPE" != "debug" ]]; then
+            echo "Unsupported build type: $BUILD_TYPE"
+            exit 1
+          fi
+
+          echo "zip_url=$ZIP_URL" >> "$GITHUB_OUTPUT"
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+
+      - name: Download Project ZIP
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.payload.outputs.zip_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          curl --fail --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/octet-stream" \
+            "$ZIP_URL" \
+            --output project.zip
+
+          test -s project.zip
+
+      - name: Extract Project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p project
+          unzip -q project.zip -d project
+
+          echo "Project extracted successfully"
+
+      - name: Find Flutter Project
+        id: find
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PUBSPEC=$(find project \
+            -maxdepth 8 \
+            -type f \
+            -name pubspec.yaml \
+            -print -quit)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "pubspec.yaml not found"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Flutter project: $PROJECT_DIR"
+
+      - name: Flutter Pub Get
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          flutter pub get
+
+      - name: Build Flutter APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ steps.payload.outputs.build_type }}
+        run: |
+          set -euo pipefail
+
+          echo "Building Flutter APK..."
+          echo "Build type: $BUILD_TYPE"
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            flutter build apk --release --verbose
+          else
+            flutter build apk --debug --verbose
+          fi
+
+      - name: Verify APK
+        id: verify
+        working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ steps.payload.outputs.build_type }}
+        run: |
+          set -euo pipefail
+
+          APK="build/app/outputs/flutter-apk/app-${BUILD_TYPE}.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK file not found: $APK"
+            find build -type f -name "*.apk" || true
+            exit 1
+          fi
+
+          echo "APK_PATH=$APK" >> "$GITHUB_OUTPUT"
+
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
-          path: ${{ steps.prepare.outputs.project_dir }}/build/app/outputs/flutter-apk/*.apk
+          path: ${{ steps.find.outputs.dir }}/${{ steps.verify.outputs.APK_PATH }}
           if-no-files-found: error
+          retention-days: 7
