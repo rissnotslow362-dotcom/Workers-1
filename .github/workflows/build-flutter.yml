@@ -10,12 +10,10 @@ on:
         description: Build job ID
         required: true
         type: string
-
       userId:
         description: Telegram user ID
         required: true
         type: string
-
       payload:
         description: Build payload JSON
         required: true
@@ -30,15 +28,15 @@ concurrency:
 
 jobs:
   build:
-    name: Build Flutter APK
+    name: Universal Flutter APK Builder
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -49,6 +47,7 @@ jobs:
         with:
           channel: stable
           flutter-version: '3.50.3'
+          cache: true
 
       - name: Accept Android SDK Licenses
         shell: bash
@@ -65,15 +64,11 @@ jobs:
 
           echo "Android SDK: $ANDROID_HOME"
 
-          echo "Accepting Android SDK licenses..."
-
           yes | flutter doctor --android-licenses
-
-          echo "Verifying Flutter Android toolchain..."
 
           flutter doctor -v
 
-          echo "Android SDK configuration completed"
+          echo "Android SDK ready"
 
       - name: Read Build Payload
         id: payload
@@ -118,6 +113,8 @@ jobs:
 
           test -s project.zip
 
+          echo "Project ZIP downloaded"
+
       - name: Extract Project
         shell: bash
         run: |
@@ -141,7 +138,7 @@ jobs:
             -print -quit)
 
           if [ -z "$PUBSPEC" ]; then
-            echo "pubspec.yaml not found"
+            echo "Flutter pubspec.yaml not found"
             exit 1
           fi
 
@@ -151,28 +148,98 @@ jobs:
 
           echo "Flutter project: $PROJECT_DIR"
 
+      - name: Inspect Android Configuration
+        working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Inspecting Android project..."
+
+          if [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "Gradle wrapper:"
+            grep -E 'distributionUrl=' \
+              android/gradle/wrapper/gradle-wrapper.properties || true
+          fi
+
+          if [ -f android/settings.gradle ]; then
+            echo "Found settings.gradle"
+          fi
+
+          if [ -f android/settings.gradle.kts ]; then
+            echo "Found settings.gradle.kts"
+          fi
+
+          if [ -f android/build.gradle ]; then
+            echo "Found build.gradle"
+          fi
+
+          if [ -f android/build.gradle.kts ]; then
+            echo "Found build.gradle.kts"
+          fi
+
       - name: Flutter Pub Get
         working-directory: ${{ steps.find.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
+
           flutter pub get
 
       - name: Build Flutter APK
+        id: build
         working-directory: ${{ steps.find.outputs.dir }}
         shell: bash
         env:
           BUILD_TYPE: ${{ steps.payload.outputs.build_type }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          echo "Building Flutter APK..."
+          echo "=================================="
+          echo " UNIVERSAL FLUTTER APK BUILDER"
+          echo "=================================="
+
           echo "Build type: $BUILD_TYPE"
 
           if [ "$BUILD_TYPE" = "release" ]; then
-            flutter build apk --release --verbose
+            BUILD_MODE="--release"
           else
-            flutter build apk --debug --verbose
+            BUILD_MODE="--debug"
+          fi
+
+          BUILD_LOG="$RUNNER_TEMP/flutter-build.log"
+
+          echo "Starting normal Flutter build..."
+
+          if flutter build apk "$BUILD_MODE" --verbose 2>&1 | tee "$BUILD_LOG"; then
+            echo "Normal build successful"
+
+          else
+            echo "Normal build failed"
+
+            if grep -Eqi \
+              'minimum supported version|android-skip-build-dependency-validation|Gradle version.*lower' \
+              "$BUILD_LOG"; then
+
+              echo "Detected Flutter Gradle dependency validation error"
+              echo "Retrying with dependency validation bypass..."
+
+              if flutter build apk "$BUILD_MODE" \
+                --android-skip-build-dependency-validation \
+                --verbose 2>&1 | tee "$RUNNER_TEMP/flutter-build-retry.log"; then
+
+                echo "Build successful with compatibility bypass"
+
+              else
+                echo "Compatibility retry failed"
+                exit 1
+              fi
+
+            else
+              echo "Build failed for a different reason."
+              echo "Check the Flutter build log above."
+              exit 1
+            fi
           fi
 
       - name: Verify APK
@@ -184,23 +251,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          APK="build/app/outputs/flutter-apk/app-${BUILD_TYPE}.apk"
+          echo "Searching generated APK..."
 
-          if [ ! -f "$APK" ]; then
-            echo "APK file not found: $APK"
-            find build -type f -name "*.apk" || true
+          APK=""
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            APK=$(find build -type f \
+              -name '*release*.apk' \
+              -print -quit)
+          else
+            APK=$(find build -type f \
+              -name '*debug*.apk' \
+              -print -quit)
+          fi
+
+          if [ -z "$APK" ]; then
+            APK=$(find build -type f \
+              -name '*.apk' \
+              -print -quit)
+          fi
+
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "APK file not found"
+            find build -type f || true
             exit 1
           fi
 
-          echo "APK_PATH=$APK" >> "$GITHUB_OUTPUT"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
 
-          echo "APK generated successfully:"
+          echo "=================================="
+          echo " APK GENERATED SUCCESSFULLY"
+          echo "=================================="
+
           ls -lh "$APK"
 
-      - name: Upload APK artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
-          path: ${{ steps.find.outputs.dir }}/${{ steps.verify.outputs.APK_PATH }}
+          path: ${{ steps.find.outputs.dir }}/${{ steps.verify.outputs.path }}
           if-no-files-found: error
           retention-days: 7
