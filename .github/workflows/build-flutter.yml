@@ -1,6 +1,8 @@
 
 name: Flutter Build APK
 
+run-name: Build ${{ inputs.jobId }}
+
 "on":
   workflow_dispatch:
     inputs:
@@ -27,7 +29,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       JOB_ID: ${{ inputs.jobId }}
@@ -43,8 +45,8 @@ jobs:
 
           echo "$PAYLOAD" | jq -e 'type == "object"' >/dev/null
 
-          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zip_url // .zipUrl // empty')
-          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.build_type // .buildType // "release"')
+          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // .zip_url // .zipUrl // empty')
+          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // .build_type // "release"')
 
           if [[ ! "$ZIP_URL" =~ ^https?:// ]]; then
             echo "::error::URL ZIP Flutter tidak valid atau tidak ditemukan."
@@ -71,32 +73,52 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.41.9"
           channel: stable
           cache: true
 
-      - name: Download ZIP
+      - name: Download ZIP from GitHub Release
         env:
           ZIP_URL: ${{ steps.data.outputs.zip_url }}
-        run: curl -fL --retry 3 "$ZIP_URL" -o project.zip
-
-      - name: Extract project
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          curl -fL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            "$ZIP_URL" \
+            -o project.zip
+
+          test -s project.zip
+
+      - name: Extract Flutter project
+        run: |
+          set -euo pipefail
+
           mkdir -p project
           unzip -q project.zip -d project
 
-          shopt -s nullglob dotglob
-          entries=(project/*/)
+          if [ ! -f project/pubspec.yaml ]; then
+            shopt -s nullglob dotglob
+            entries=(project/*/)
 
-          if [ "${#entries[@]}" -eq 1 ] && [ -f "${entries[0]}pubspec.yaml" ]; then
-            tmp=$(mktemp -d)
-            mv "${entries[0]}"* "$tmp"/
-            rm -rf project
-            mv "$tmp" project
+            if [ "${#entries[@]}" -eq 1 ] && [ -f "${entries[0]}pubspec.yaml" ]; then
+              tmp=$(mktemp -d)
+              cp -a "${entries[0]}." "$tmp/"
+              rm -rf project
+              mkdir -p project
+              cp -a "$tmp/." project/
+              rm -rf "$tmp"
+            fi
           fi
 
-          test -f project/pubspec.yaml
+          if [ ! -f project/pubspec.yaml ]; then
+            echo "::error::pubspec.yaml tidak ditemukan. Pastikan ZIP berisi project Flutter."
+            exit 1
+          fi
+
+      - name: Flutter doctor
+        run: flutter doctor -v
 
       - name: Flutter pub get
         working-directory: project
@@ -114,6 +136,12 @@ jobs:
           else
             flutter build apk --release
           fi
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          ls -lah project/build/app/outputs/flutter-apk/
+          find project/build/app/outputs/flutter-apk/ -maxdepth 1 -type f -name "*.apk" | grep -q .
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
