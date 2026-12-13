@@ -35,22 +35,47 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Flutter
+      - name: Setup Flutter Stable
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.50.1"
           cache: true
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Check Build Environment
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "platforms;android-37"
+
+          yes | flutter doctor --android-licenses >/dev/null || true
+
+          flutter doctor -v
+
+      - name: Check Environment
         run: |
           set -euo pipefail
           flutter --version
@@ -72,14 +97,14 @@ jobs:
             /tmp/payload.json)
 
           if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "::error::Missing project ZIP URL"
+            echo "::error::Missing project ZIP URL in payload"
             exit 1
           fi
 
           mkdir -p project
 
           CURL_ARGS=(
-            -sS -L
+            -fLsS
             --retry 3
             --retry-all-errors
             --retry-delay 5
@@ -96,27 +121,12 @@ jobs:
               ;;
           esac
 
-          HTTP_CODE=$(curl "${CURL_ARGS[@]}" \
-            -o project.zip \
-            -w "%{http_code}" \
-            "$ZIP_URL")
+          curl "${CURL_ARGS[@]}" "$ZIP_URL" -o project.zip
 
-          echo "HTTP status: $HTTP_CODE"
-
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Project download failed"
-            head -c 2000 project.zip || true
-            exit 1
-          fi
-
-          if ! unzip -tq project.zip; then
-            echo "::error::Invalid project ZIP"
-            exit 1
-          fi
-
+          unzip -tq project.zip
           unzip -q project.zip -d project
 
-          echo "Project downloaded successfully"
+          echo "Project downloaded and extracted"
 
       - name: Locate Flutter Project
         shell: bash
@@ -124,7 +134,7 @@ jobs:
           set -euo pipefail
 
           PUBSPEC=$(find project \
-            -maxdepth 10 \
+            -maxdepth 12 \
             -type f \
             -name pubspec.yaml \
             -not -path '*/.dart_tool/*' \
@@ -132,15 +142,115 @@ jobs:
 
           if [ -z "$PUBSPEC" ]; then
             echo "::error::pubspec.yaml not found"
-            find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
           echo "Flutter project: $PROJECT_DIR"
+
+      - name: Align Android Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("android")
+          if not root.exists():
+              raise SystemExit("Android directory not found")
+
+          # Update common AGP declarations.
+          files = list(root.rglob("*.gradle")) + list(root.rglob("*.gradle.kts"))
+
+          for path in files:
+              text = path.read_text(errors="ignore")
+              original = text
+
+              text = re.sub(
+                  r'(["\']com\.android\.(?:application|library)["\']\s+version\s+["\'])[^"\']+(["\'])',
+                  r'\g<1>9.1.1\2',
+                  text
+              )
+
+              text = re.sub(
+                  r'(com\.android\.tools\.build:gradle:)[0-9][^\'"\s]*',
+                  r'\g<1>9.1.1',
+                  text
+              )
+
+              text = re.sub(
+                  r'((?:id\s*\(\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\)|'
+                  r'["\']org\.jetbrains\.kotlin\.android["\']|'
+                  r'kotlin\s*\(\s*["\']android["\']\s*\))\s*version\s*["\'])[^"\']+(["\'])',
+                  r'\g<1>2.4.10\2',
+                  text
+              )
+
+              text = re.sub(
+                  r'(org\.jetbrains\.kotlin:kotlin-gradle-plugin:)[0-9][^\'"\s]*',
+                  r'\g<1>2.4.10',
+                  text
+              )
+
+              if text != original:
+                  path.write_text(text)
+                  print("Updated:", path)
+
+          # Update common version catalog keys.
+          for path in root.rglob("libs.versions.toml"):
+              text = path.read_text(errors="ignore")
+              original = text
+
+              text = re.sub(
+                  r'(?m)^(\s*(?:agp|androidGradlePlugin)\s*=\s*")[^"]+(")',
+                  r'\g<1>9.1.1\2',
+                  text
+              )
+
+              text = re.sub(
+                  r'(?m)^(\s*kotlin\s*=\s*")[^"]+(")',
+                  r'\g<1>2.4.10\2',
+                  text
+              )
+
+              if text != original:
+                  path.write_text(text)
+                  print("Updated version catalog:", path)
+
+          # Use Gradle compatible with AGP 9.1.1.
+          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
+          if wrapper.exists():
+              text = wrapper.read_text(errors="ignore")
+              text = re.sub(
+                  r'distributionUrl=.*',
+                  'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip',
+                  text
+              )
+              wrapper.write_text(text)
+              print("Updated Gradle Wrapper")
+
+          # Keep compatibility for existing Flutter Android projects.
+          props = root / "gradle.properties"
+          current = props.read_text(errors="ignore") if props.exists() else ""
+
+          for key, value in (
+              ("android.builtInKotlin", "false"),
+              ("android.newDsl", "false"),
+          ):
+              if not re.search(rf'(?m)^\s*{re.escape(key)}\s*=', current):
+                  current += f"\n{key}={value}\n"
+
+          props.write_text(current)
+          print("Android compatibility properties configured")
+          PY
+
+          echo "Android build configuration prepared"
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -149,20 +259,8 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          for attempt in 1 2 3; do
-            echo "Pub get attempt $attempt"
-
-            if flutter pub get; then
-              exit 0
-            fi
-
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Flutter dependencies failed"
-              exit 1
-            fi
-
-            sleep 15
-          done
+          flutter clean
+          flutter pub get
 
       - name: Build Release APK
         shell: bash
@@ -171,50 +269,39 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          BUILD_SUCCESS=false
+          echo "Starting release APK build"
 
-          for attempt in 1 2 3; do
-            echo "========== BUILD ATTEMPT $attempt =========="
+          set -o pipefail
+          flutter build apk --release -v 2>&1 | tee "$RUNNER_TEMP/flutter-build.log"
+          BUILD_STATUS=${PIPESTATUS[0]}
 
-            if flutter build apk \
-              --release \
-              --android-skip-build-dependency-validation \
-              -v 2>&1 | tee "/tmp/build-$attempt.log"; then
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "::error::Flutter APK build failed"
 
-              BUILD_SUCCESS=true
-              break
-            fi
+            grep -n -A 12 -B 5 -E \
+              "FAILURE:|What went wrong:|Caused by:|Exception:|Error:" \
+              "$RUNNER_TEMP/flutter-build.log" \
+              | tail -200 || true
 
-            echo "Build attempt $attempt failed"
-
-            grep -n -A 8 -B 5 -E \
-              "What went wrong:|Where:|Caused by:|FAILURE:|Could not|Error:" \
-              "/tmp/build-$attempt.log" \
-              | tail -150 || true
-
-            if [ "$attempt" -lt 3 ]; then
-              sleep 20
-            fi
-          done
-
-          if [ "$BUILD_SUCCESS" != "true" ]; then
-            echo "::error::APK build failed"
-            exit 1
-          fi
-
-          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK output not found"
-            find "$PROJECT_DIR/build" -name "*.apk" -type f || true
-            exit 1
+            exit "$BUILD_STATUS"
           fi
 
           mkdir -p "$GITHUB_WORKSPACE/output"
 
+          find build/app/outputs -type f -name "*.apk" -print
+
+          APK=$(find build/app/outputs \
+            -type f \
+            -name "app-release.apk" \
+            | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
 
-          echo "APK successfully built"
           ls -lh "$GITHUB_WORKSPACE/output/app-release.apk"
 
       - name: Upload APK Artifact
@@ -229,8 +316,11 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo "## Flutter APK Build" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Telegram User: ${{ inputs.userId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Flutter APK Build"
+            echo ""
+            echo "- Job ID: ${{ inputs.jobId }}"
+            echo "- Telegram User: ${{ inputs.userId }}"
+            echo "- Flutter: 3.50.1"
+            echo "- Status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
