@@ -152,6 +152,94 @@ jobs:
 
           echo "Flutter project: $PROJECT_DIR"
 
+      - name: Fix Android Gradle Plugin Version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          android = Path("android")
+          target = "9.1.1"
+          changed = 0
+
+          files = (
+              list(android.rglob("settings.gradle")) +
+              list(android.rglob("settings.gradle.kts")) +
+              list(android.rglob("build.gradle")) +
+              list(android.rglob("build.gradle.kts"))
+          )
+
+          for path in files:
+              original = path.read_text(errors="ignore")
+              content = original
+
+              # Plugins DSL
+              content = re.sub(
+                  r'(id\s*\(?\s*["\']com\.android\.(?:application|library)["\']\)?\s*version\s*["\'])[^"\']+(["\'])',
+                  lambda m: m.group(1) + target + m.group(2),
+                  content
+              )
+
+              # Legacy buildscript classpath
+              content = re.sub(
+                  r'(com\.android\.tools\.build:gradle:)[0-9][^\'"]*',
+                  lambda m: m.group(1) + target,
+                  content
+              )
+
+              if content != original:
+                  path.write_text(content)
+                  changed += 1
+                  print("Updated:", path)
+
+          # Version catalog support
+          catalogs = list(android.rglob("libs.versions.toml"))
+
+          for path in catalogs:
+              original = path.read_text(errors="ignore")
+              content = original
+
+              content = re.sub(
+                  r'(?m)^(\s*agp\s*=\s*["\'])[^"\']+(["\'])',
+                  lambda m: m.group(1) + target + m.group(2),
+                  content
+              )
+
+              content = re.sub(
+                  r'(?m)^(\s*androidGradlePlugin\s*=\s*["\'])[^"\']+(["\'])',
+                  lambda m: m.group(1) + target + m.group(2),
+                  content
+              )
+
+              if content != original:
+                  path.write_text(content)
+                  changed += 1
+                  print("Updated version catalog:", path)
+
+          print("Target AGP version:", target)
+          print("Files updated:", changed)
+
+          if changed == 0:
+              raise SystemExit(
+                  "ERROR: AGP declaration not found. "
+                  "Cannot safely update Android Gradle Plugin."
+              )
+          PY
+
+          echo "Checking Android Gradle Plugin declarations..."
+
+          grep -RniE \
+            'com\.android\.tools\.build:gradle:|com\.android\.(application|library).*version|agp\s*=' \
+            android \
+            --include='*.gradle' \
+            --include='*.gradle.kts' \
+            --include='*.toml' || true
+
       - name: Fix Gradle Wrapper Version
         shell: bash
         run: |
@@ -349,5 +437,6 @@ jobs:
             echo "- Telegram User: ${{ inputs.userId }}"
             echo "- Flutter: 3.50.1"
             echo "- Gradle: 9.3.1"
+            echo "- AGP target: 9.1.1"
             echo "- Status: ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
