@@ -1,0 +1,54 @@
+
+name: Test GitHub Actions
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_message:
+        description: "Pesan untuk pengujian"
+        required: false
+        default: "GitHub Actions berhasil!"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-github-actions
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test Workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Informasi Repository
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Workflow: $GITHUB_WORKFLOW"
+
+      - name: Test Runner
+        run: |
+          echo "Runner GitHub Actions aktif!"
+          echo "Sistem operasi:"
+          uname -a
+
+      - name: Test Berhasil
+        env:
+          MESSAGE: ${{ inputs.test_message }}
+        run: |
+          echo "$MESSAGE"
+          echo "TEST_SUCCESS=true" >> "$GITHUB_ENV"
+
+      - name: Hasil Pengujian
+        if: success()
+        run: |
+          echo "================================"
+          echo "GITHUB ACTIONS BERHASIL"
+          echo "================================"
