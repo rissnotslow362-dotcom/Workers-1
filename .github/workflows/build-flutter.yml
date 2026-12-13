@@ -33,10 +33,33 @@ jobs:
       TG_CHAT: ${{ inputs.userId }}
       JOB_ID: ${{ inputs.jobId }}
       PAYLOAD_JSON: ${{ inputs.payload }}
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validasi Konfigurasi
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TG_TOKEN" ]; then
+            echo "::error::Secret TELEGRAM_BOT_TOKEN belum tersedia."
+            exit 1
+          fi
+
+          if [ -z "$TG_CHAT" ]; then
+            echo "::error::Telegram User ID kosong."
+            exit 1
+          fi
+
+          if [ -z "$PAYLOAD_JSON" ]; then
+            echo "::error::Build payload kosong."
+            exit 1
+          fi
+
+          echo "Konfigurasi berhasil divalidasi."
 
       - name: Parse Build Payload
         id: payload
@@ -67,29 +90,47 @@ jobs:
 
           values = {
               "source_url": get(
-                  "source_url", "sourceUrl", "url",
-                  "zip_url", "zipUrl",
-                  "download_url", "downloadUrl"
+                  "zipAssetUrl",
+                  "zip_asset_url",
+                  "source_url",
+                  "sourceUrl",
+                  "url",
+                  "zip_url",
+                  "zipUrl",
+                  "download_url",
+                  "downloadUrl"
               ),
               "app_name": get(
-                  "app_name", "appName", "name",
+                  "appName",
+                  "app_name",
+                  "name",
                   default="app"
               ),
               "package_name": get(
-                  "package_name", "packageName", "package"
+                  "packageName",
+                  "package_name",
+                  "package"
               ),
               "version": get("version", default="1.0.0"),
+              "build_type": get("buildType", "build_type", default="release"),
           }
+
+          if not values["source_url"]:
+              raise SystemExit(
+                  "URL ZIP tidak ditemukan. "
+                  "Payload harus berisi zipAssetUrl atau source_url."
+              )
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               for key, value in values.items():
-                  f.write(f"{key}<<PAYLOAD_EOF\n")
-                  f.write(value + "\n")
-                  f.write("PAYLOAD_EOF\n")
+                  if "\n" in value or "\r" in value:
+                      raise SystemExit(f"Nilai {key} mengandung newline")
+                  f.write(f"{key}={value}\n")
 
-          print("Payload berhasil dibaca")
-          print("Source URL tersedia:", bool(values["source_url"]))
+          print("Payload berhasil dibaca.")
+          print("Source URL tersedia: Ya")
           print("App name:", values["app_name"])
+          print("Build type:", values["build_type"])
           PY
 
       - name: Setup Java 17
@@ -104,8 +145,8 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Siapkan Source Project
-        id: source
+      - name: Download Source ZIP
+        id: download
         env:
           SOURCE_URL: ${{ steps.payload.outputs.source_url }}
         shell: bash
@@ -114,36 +155,82 @@ jobs:
 
           mkdir -p extracted
 
-          if [ -n "$SOURCE_URL" ]; then
-            echo "Download source project..."
+          echo "Memeriksa URL source..."
 
-            curl -fL --retry 3 --retry-delay 2 \
-              "$SOURCE_URL" -o source.zip
+          HOST=$(python3 -c \
+            'import sys,urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname or "")' \
+            "$SOURCE_URL")
 
-            unzip -oq source.zip -d extracted
+          if [ "$HOST" = "api.github.com" ]; then
+            echo "Mendeteksi GitHub Release Asset API."
+
+            curl -fLsS \
+              --retry 3 \
+              --retry-delay 2 \
+              -H "Accept: application/octet-stream" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$SOURCE_URL" \
+              -o source.zip
           else
-            ZIP=$(find . -maxdepth 3 -type f \
-              -name "*.zip" \
-              ! -path "./.git/*" | head -n 1)
+            echo "Mendeteksi URL download biasa."
 
-            if [ -z "$ZIP" ]; then
-              echo "Source ZIP tidak ditemukan"
-              exit 1
-            fi
-
-            unzip -oq "$ZIP" -d extracted
+            curl -fLsS \
+              --retry 3 \
+              --retry-delay 2 \
+              "$SOURCE_URL" \
+              -o source.zip
           fi
 
-          PUB=$(find extracted -type f \
+          if [ ! -s source.zip ]; then
+            echo "File ZIP kosong atau gagal didownload."
+            exit 1
+          fi
+
+          echo "Memeriksa file ZIP..."
+
+          python3 - <<'PY'
+          import zipfile
+
+          path = "source.zip"
+
+          if not zipfile.is_zipfile(path):
+              raise SystemExit(
+                  "File yang didownload bukan ZIP valid. "
+                  "Periksa URL Release Asset."
+              )
+
+          with zipfile.ZipFile(path) as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"ZIP rusak: {bad}")
+
+          print("ZIP valid dan tidak rusak.")
+          PY
+
+          echo "Mengekstrak source..."
+
+          unzip -oq source.zip -d extracted
+
+          echo "Source berhasil diekstrak."
+
+      - name: Deteksi Flutter Project
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PUB=$(find extracted \
+            -type f \
             -name pubspec.yaml \
             ! -path "*/.dart_tool/*" \
-            | awk '{print length, $0}' \
-            | sort -n \
-            | head -n1 \
-            | cut -d' ' -f2-)
+            ! -path "*/build/*" \
+            -print -quit)
 
           if [ -z "$PUB" ]; then
-            echo "pubspec.yaml tidak ditemukan"
+            echo "::error::pubspec.yaml tidak ditemukan dalam ZIP."
+            echo "Isi ZIP:"
+            find extracted -maxdepth 4 -type f | head -n 100
             exit 1
           fi
 
@@ -151,34 +238,43 @@ jobs:
 
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-          echo "Project ditemukan: $DIR"
+          echo "Flutter project ditemukan: $DIR"
+
+          if [ ! -d "$DIR/android" ]; then
+            echo "::error::Folder android tidak ditemukan."
+            exit 1
+          fi
 
       - name: Notifikasi Build Dimulai
-        if: env.TG_TOKEN != ''
         continue-on-error: true
         run: |
-          curl -sS -X POST \
+          curl -fsS -X POST \
             "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
             -d chat_id="${TG_CHAT}" \
             --data-urlencode \
-            "text=🚀 Build APK dimulai (Job ${JOB_ID})"
+            "text=🚀 Build APK dimulai (Job ${JOB_ID})" \
+            || true
 
       - name: Flutter Dependencies
         working-directory: ${{ steps.source.outputs.dir }}
+        shell: bash
         run: |
           set -euo pipefail
 
           flutter --version
+
           flutter config --no-analytics
+
           flutter pub get
 
       - name: Build APK Release
         working-directory: ${{ steps.source.outputs.dir }}
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
 
-          flutter build apk --release \
+          flutter build apk \
+            --release \
             --android-skip-build-dependency-validation \
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
@@ -186,24 +282,30 @@ jobs:
         id: apk
         env:
           APP_NAME: ${{ steps.payload.outputs.app_name }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          APK=$(find extracted -type f \
-            -name "app-release.apk" | head -n1)
+          APK=$(find extracted \
+            -type f \
+            -name "app-release.apk" \
+            -print -quit)
 
           if [ -z "$APK" ]; then
-            APK=$(find extracted -type f \
+            APK=$(find extracted \
+              -type f \
               -name "*.apk" \
-              -path "*release*" | head -n1)
+              -path "*/release/*" \
+              -print -quit)
           fi
 
           if [ -z "$APK" ]; then
-            echo "APK tidak ditemukan"
+            echo "::error::APK release tidak ditemukan."
             exit 1
           fi
 
           NAME="${APP_NAME:-app}"
+
           NAME=$(echo "$NAME" | \
             sed 's/[^A-Za-z0-9_-]/_/g')
 
@@ -211,23 +313,34 @@ jobs:
 
           cp "$APK" "$OUT"
 
-          echo "file=$OUT" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -c%s "$OUT")" >> "$GITHUB_OUTPUT"
+          SIZE=$(stat -c%s "$OUT")
 
-          echo "APK berhasil dibuat: $OUT"
+          if [ "$SIZE" -le 0 ]; then
+            echo "::error::APK kosong."
+            exit 1
+          fi
+
+          echo "file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+          echo "APK berhasil dibuat."
+          echo "File: $OUT"
+          echo "Size: $SIZE bytes"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.run_id }}
           path: ${{ steps.apk.outputs.file }}
+          if-no-files-found: error
           retention-days: 7
 
       - name: Kirim APK ke Telegram
-        if: success() && env.TG_TOKEN != ''
+        if: success()
         env:
           APK_FILE: ${{ steps.apk.outputs.file }}
           APK_SIZE: ${{ steps.apk.outputs.size }}
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -236,7 +349,7 @@ jobs:
               "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
               -d chat_id="${TG_CHAT}" \
               --data-urlencode \
-              "text=✅ Build sukses, tetapi APK lebih dari 50 MB. Download Artifact: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              "text=✅ Build sukses! APK lebih dari 50 MB. Download Artifact: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           else
             curl -fsS -X POST \
               "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" \
@@ -245,14 +358,15 @@ jobs:
               -F caption="✅ Build Sukses (Job ${JOB_ID})"
           fi
 
+          echo "APK berhasil dikirim ke Telegram."
+
       - name: Notifikasi Build Gagal
         if: failure() && env.TG_TOKEN != ''
         continue-on-error: true
+        shell: bash
         run: |
-          TAIL=$(tail -n 25 build.log 2>/dev/null || \
-            echo "Build gagal sebelum log tersedia")
-
-          TAIL=$(echo "$TAIL" | cut -c1-150)
+          TAIL=$(tail -n 25 "$GITHUB_WORKSPACE/build.log" 2>/dev/null || \
+            echo "Build gagal sebelum log tersedia.")
 
           curl -sS -X POST \
             "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
@@ -261,4 +375,4 @@ jobs:
             "text=❌ Build Gagal (Job ${JOB_ID})
 
           Log:
-          ${TAIL}"
+          ${TAIL}" || true
