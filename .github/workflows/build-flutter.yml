@@ -53,9 +53,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
           if [ ! -x "$SDKMANAGER" ]; then
@@ -63,21 +60,31 @@ jobs:
             exit 1
           fi
 
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          echo "Accepting Android SDK licenses..."
+
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null || true
+          set -o pipefail
+
+          echo "Installing Android SDK packages..."
 
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
-            "platforms;android-36" \
-            "platforms;android-37"
+            "platforms;android-36"
 
-          yes | flutter doctor --android-licenses >/dev/null || true
+          echo "Android SDK installation completed"
 
           flutter doctor -v
 
       - name: Check Environment
+        shell: bash
         run: |
           set -euo pipefail
+
           flutter --version
           dart --version
           java -version
@@ -123,7 +130,11 @@ jobs:
 
           curl "${CURL_ARGS[@]}" "$ZIP_URL" -o project.zip
 
-          unzip -tq project.zip
+          if ! unzip -tq project.zip; then
+            echo "::error::Invalid project ZIP"
+            exit 1
+          fi
+
           unzip -q project.zip -d project
 
           echo "Project downloaded and extracted"
@@ -142,12 +153,14 @@ jobs:
 
           if [ -z "$PUBSPEC" ]; then
             echo "::error::pubspec.yaml not found"
+            find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
           echo "Flutter project: $PROJECT_DIR"
 
       - name: Align Android Build Tools
@@ -162,15 +175,18 @@ jobs:
           import re
 
           root = Path("android")
+
           if not root.exists():
               raise SystemExit("Android directory not found")
 
-          # Update common AGP declarations.
-          files = list(root.rglob("*.gradle")) + list(root.rglob("*.gradle.kts"))
+          files = (
+              list(root.rglob("*.gradle")) +
+              list(root.rglob("*.gradle.kts"))
+          )
 
           for path in files:
-              text = path.read_text(errors="ignore")
-              original = text
+              original = path.read_text(errors="ignore")
+              text = original
 
               text = re.sub(
                   r'(["\']com\.android\.(?:application|library)["\']\s+version\s+["\'])[^"\']+(["\'])',
@@ -202,10 +218,9 @@ jobs:
                   path.write_text(text)
                   print("Updated:", path)
 
-          # Update common version catalog keys.
           for path in root.rglob("libs.versions.toml"):
-              text = path.read_text(errors="ignore")
-              original = text
+              original = path.read_text(errors="ignore")
+              text = original
 
               text = re.sub(
                   r'(?m)^(\s*(?:agp|androidGradlePlugin)\s*=\s*")[^"]+(")',
@@ -223,34 +238,42 @@ jobs:
                   path.write_text(text)
                   print("Updated version catalog:", path)
 
-          # Use Gradle compatible with AGP 9.1.1.
           wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
+
           if wrapper.exists():
               text = wrapper.read_text(errors="ignore")
+
               text = re.sub(
                   r'distributionUrl=.*',
                   'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip',
                   text
               )
+
               wrapper.write_text(text)
               print("Updated Gradle Wrapper")
 
-          # Keep compatibility for existing Flutter Android projects.
           props = root / "gradle.properties"
-          current = props.read_text(errors="ignore") if props.exists() else ""
+
+          current = (
+              props.read_text(errors="ignore")
+              if props.exists()
+              else ""
+          )
 
           for key, value in (
               ("android.builtInKotlin", "false"),
               ("android.newDsl", "false"),
           ):
-              if not re.search(rf'(?m)^\s*{re.escape(key)}\s*=', current):
+              if not re.search(
+                  rf'(?m)^\s*{re.escape(key)}\s*=',
+                  current
+              ):
                   current += f"\n{key}={value}\n"
 
           props.write_text(current)
-          print("Android compatibility properties configured")
-          PY
 
-          echo "Android build configuration prepared"
+          print("Android configuration prepared")
+          PY
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -269,10 +292,13 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          echo "Starting release APK build"
+          echo "Starting Flutter release build"
 
           set -o pipefail
-          flutter build apk --release -v 2>&1 | tee "$RUNNER_TEMP/flutter-build.log"
+
+          flutter build apk --release -v 2>&1 \
+            | tee "$RUNNER_TEMP/flutter-build.log"
+
           BUILD_STATUS=${PIPESTATUS[0]}
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
@@ -288,19 +314,20 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/output"
 
-          find build/app/outputs -type f -name "*.apk" -print
-
           APK=$(find build/app/outputs \
             -type f \
             -name "app-release.apk" \
-            | head -n 1)
+            | head -n 1 || true)
 
           if [ -z "$APK" ]; then
             echo "::error::Release APK not found"
+            find build -type f -name "*.apk" || true
             exit 1
           fi
 
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
+
+          echo "APK successfully built"
 
           ls -lh "$GITHUB_WORKSPACE/output/app-release.apk"
 
