@@ -61,42 +61,57 @@ jobs:
 
           echo "Reading build payload..."
 
-          ZIP_URL=$(echo "$BUILD_PAYLOAD" | jq -r \
-            '.zipAssetUrl // .zip_url // .zipUrl // empty')
+          echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
 
-          BUILD_TYPE=$(echo "$BUILD_PAYLOAD" | jq -r \
-            '.buildType // .build_type // "release"')
+          echo "Payload fields:"
+          jq -r 'keys[]' /tmp/build-payload.json
+
+          ZIP_URL=$(jq -r \
+            '.zipAssetUrl // .zip_url // .zipUrl // empty' \
+            /tmp/build-payload.json)
 
           if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "::error::ZIP download URL missing in payload"
+            echo "::error::ZIP URL missing from payload"
             exit 1
           fi
 
-          echo "Build type: $BUILD_TYPE"
-
           mkdir -p project
 
-          echo "Downloading project ZIP..."
+          echo "Downloading project archive..."
 
-          curl --fail \
-            --location \
-            --retry 5 \
+          HTTP_CODE=$(curl -sS -L \
+            --retry 3 \
             --retry-all-errors \
             --retry-delay 5 \
             --connect-timeout 30 \
             --max-time 600 \
             -H "Authorization: Bearer $GH_TOKEN" \
-            "$ZIP_URL" \
-            -o project.zip
+            -H "Accept: application/octet-stream" \
+            -o project.zip \
+            -w "%{http_code}" \
+            "$ZIP_URL")
+
+          echo "HTTP status: $HTTP_CODE"
+          echo "Downloaded size: $(stat -c%s project.zip) bytes"
+          echo "File type:"
+          file project.zip
+
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Download returned HTTP $HTTP_CODE"
+            head -c 2000 project.zip
+            exit 1
+          fi
 
           if ! unzip -tq project.zip; then
-            echo "::error::Invalid project ZIP"
+            echo "::error::Downloaded response is not a valid ZIP"
+            echo "Response preview:"
+            head -c 2000 project.zip
             exit 1
           fi
 
           unzip -q project.zip -d project
 
-          echo "Project extracted successfully."
+          echo "Project extraction successful."
 
       - name: Locate Flutter Project
         shell: bash
@@ -110,12 +125,14 @@ jobs:
             -type f \
             -name pubspec.yaml \
             -not -path '*/.dart_tool/*' \
-            | head -n 1)
+            | head -n 1 || true)
 
           if [ -z "$PUBSPEC" ]; then
-            echo "::error::Flutter pubspec.yaml not found after extraction"
+            echo "::error::Flutter pubspec.yaml not found"
+
             echo "Extracted files:"
-            find project -maxdepth 4 -type f | head -100
+            find project -maxdepth 5 -type f | head -100
+
             exit 1
           fi
 
@@ -123,7 +140,7 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Flutter project: $PROJECT_DIR"
+          echo "Flutter project found: $PROJECT_DIR"
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -140,7 +157,7 @@ jobs:
             fi
 
             if [ "$attempt" -eq 3 ]; then
-              echo "::error::Flutter dependencies download failed"
+              echo "::error::Flutter dependency installation failed"
               exit 1
             fi
 
@@ -184,18 +201,15 @@ jobs:
               exit 1
             fi
 
-            echo "Retrying build in 20 seconds..."
+            echo "Retrying in 20 seconds..."
             sleep 20
           done
 
-          APK=$(find build/app/outputs/flutter-apk \
-            -maxdepth 1 \
-            -type f \
-            -name '*release*.apk' \
-            | head -n 1)
+          APK="build/app/outputs/flutter-apk/app-release.apk"
 
-          if [ -z "$APK" ]; then
+          if [ ! -f "$APK" ]; then
             echo "::error::Release APK not found"
+            find build -name "*.apk" -type f || true
             exit 1
           fi
 
@@ -203,9 +217,7 @@ jobs:
 
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
 
-          echo "APK_PATH=$GITHUB_WORKSPACE/output/app-release.apk" >> "$GITHUB_ENV"
-
-          echo "APK build successful."
+          echo "APK successfully generated."
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
