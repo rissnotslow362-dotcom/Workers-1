@@ -1,40 +1,65 @@
-
 name: Build Flutter APK
 
-run-name: Build ${{ inputs.jobId }}
+run-name: Build job-${{ inputs.job_id }}
 
 on:
   workflow_dispatch:
     inputs:
-      jobId:
-        description: "Build Job ID"
-        required: true
-        type: string
-      userId:
-        description: "Telegram User ID"
-        required: true
-        type: string
-      payload:
-        description: "Build Payload JSON"
-        required: true
-        type: string
+      job_id:
+        description: "ID job"
+        required: false
+        default: "manual"
+      source_url:
+        description: "URL zip proyek (opsional)"
+        required: false
+        default: ""
+      app_name:
+        description: "Nama aplikasi (opsional)"
+        required: false
+        default: ""
+      chat_id:
+        description: "Chat ID Telegram (opsional, default dari secret)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
-
-concurrency:
-  group: flutter-${{ github.repository }}-${{ inputs.jobId }}
-  cancel-in-progress: false
 
 jobs:
   build:
     name: Build Flutter APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    env:
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ inputs.chat_id != '' && inputs.chat_id || secrets.TELEGRAM_CHAT_ID }}
+      JOB_ID: ${{ inputs.job_id }}
+      APP_NAME: ${{ inputs.app_name }}
+      SOURCE_URL: ${{ inputs.source_url }}
 
     steps:
-      - name: Checkout Worker
+      - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Siapkan source proyek
+        id: src
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          if [ -n "${SOURCE_URL}" ]; then
+            curl -fL --retry 3 "${SOURCE_URL}" -o src.zip
+            rm -rf extracted/*
+            unzip -q src.zip -d extracted
+          elif [ -z "$(ls -A extracted 2>/dev/null)" ]; then
+            ZIP=$(ls ./*.zip uploads/*.zip 2>/dev/null | head -n1 || true)
+            [ -n "$ZIP" ] || { echo "Tidak ada source (source_url kosong, extracted/ kosong, tidak ada zip)"; exit 1; }
+            unzip -q "$ZIP" -d extracted
+          fi
+          PUB=$(find extracted -name pubspec.yaml -not -path "*/.*" | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          [ -n "$PUB" ] || { echo "pubspec.yaml tidak ditemukan"; exit 1; }
+          DIR=$(dirname "$PUB")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project dir: $DIR"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -48,225 +73,111 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Download Project ZIP
+      - name: Tambal Gradle untuk AGP 9 / Kotlin 2.x
         env:
-          GH_TOKEN: ${{ github.token }}
-          PAYLOAD_JSON: ${{ inputs.payload }}
-        shell: bash
+          PROJ: ${{ steps.src.outputs.dir }}
         run: |
           set -euo pipefail
+          cat > /tmp/patch.py <<'PY'
+          import re, sys, pathlib
+          root = pathlib.Path(sys.argv[1])
 
-          ZIP_URL=$(echo "$PAYLOAD_JSON" | jq -r \
-            '.zipAssetUrl // .zip_url // empty')
+          # 1) gradle.properties: opt-out DSL baru AGP 9 agar sintaks lama tetap jalan
+          props = root / "android" / "gradle.properties"
+          props.parent.mkdir(parents=True, exist_ok=True)
+          text = props.read_text() if props.exists() else ""
+          wanted = {
+              "android.newDsl": "false",
+              "android.builtInKotlin": "false",
+              "org.gradle.jvmargs": "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
+              "org.gradle.daemon": "false",
+              "android.useAndroidX": "true",
+              "android.enableJetifier": "false",
+          }
+          for k, v in wanted.items():
+              if re.search(r"^" + re.escape(k) + r"\s*=", text, re.M):
+                  text = re.sub(r"^" + re.escape(k) + r"\s*=.*$", f"{k}={v}", text, flags=re.M)
+              else:
+                  text += ("" if text.endswith("\n") or not text else "\n") + f"{k}={v}\n"
+          props.write_text(text)
 
-          if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "ERROR: ZIP URL tidak ditemukan."
-            exit 1
-          fi
-
-          mkdir -p extracted
-
-          curl -fL \
-            --retry 3 \
-            --retry-delay 3 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$ZIP_URL" \
-            -o project.zip
-
-          if [ ! -s project.zip ]; then
-            echo "ERROR: ZIP kosong."
-            exit 1
-          fi
-
-          unzip -q project.zip -d extracted
-
-          echo "Project ZIP berhasil diekstrak."
-
-      - name: Locate Flutter Project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          PUBSPEC=$(find extracted \
-            -type f \
-            -name pubspec.yaml \
-            -not -path '*/.dart_tool/*' \
-            -print -quit)
-
-          if [ -z "$PUBSPEC" ]; then
-            echo "ERROR: pubspec.yaml tidak ditemukan."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$PUBSPEC")
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Project ditemukan: $PROJECT_DIR"
-
-      - name: Fix Android Gradle
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          if [ ! -d android ]; then
-            echo "ERROR: Folder android tidak ditemukan."
-            exit 1
-          fi
-
-          python3 <<'PY'
-          import re
-          from pathlib import Path
-
-          root = Path("android")
-
-          agp = "9.1.1"
-          wrapper_version = "9.5.0"
-
-          files = [
-              root / "settings.gradle",
-              root / "settings.gradle.kts",
-              root / "build.gradle",
-              root / "build.gradle.kts",
-              root / "gradle/libs.versions.toml",
-          ]
-
-          for file in files:
-              if not file.exists():
+          # 2) kotlinOptions { jvmTarget } -> kotlin { compilerOptions { jvmTarget } }
+          block = ("\nkotlin {\n    compilerOptions {\n"
+                   "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)\n"
+                   "    }\n}\n")
+          for f in list((root / "android").rglob("build.gradle.kts")) + list((root / "android").rglob("build.gradle")):
+              if "/build/" in str(f) or "/.gradle/" in str(f):
                   continue
-
-              content = file.read_text()
-
-              # Android Gradle Plugin declarations.
-              content = re.sub(
-                  r'(id\s*\(?\s*["\']com\.android\.(?:application|library)["\']'
-                  r'\s*\)?\s*version\s*["\'])[^"\']+(["\'])',
-                  lambda m: m.group(1) + agp + m.group(2),
-                  content
-              )
-
-              # Legacy AGP classpath.
-              content = re.sub(
-                  r'(com\.android\.tools\.build:gradle:)'
-                  r'[\d.]+',
-                  lambda m: m.group(1) + agp,
-                  content
-              )
-
-              # Version catalog AGP.
-              if file.name == "libs.versions.toml":
-                  content = re.sub(
-                      r'(?m)^(\s*agp\s*=\s*["\'])[^"\']+(["\'])',
-                      lambda m: m.group(1) + agp + m.group(2),
-                      content
-                  )
-
-              file.write_text(content)
-              print("Checked:", file)
-
-          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
-
-          if not wrapper.exists():
-              raise SystemExit("Gradle wrapper tidak ditemukan.")
-
-          content = wrapper.read_text()
-
-          content, count = re.subn(
-              r'(?m)^distributionUrl=.*$',
-              'distributionUrl=https\\://services.gradle.org/distributions/gradle-'
-              + wrapper_version + '-bin.zip',
-              content
-          )
-
-          if count == 0:
-              raise SystemExit("distributionUrl tidak ditemukan.")
-
-          wrapper.write_text(content)
-
-          print("AGP:", agp)
-          print("Gradle:", wrapper_version)
+              s = f.read_text()
+              if "kotlinOptions" not in s:
+                  continue
+              s = re.sub(r"kotlinOptions\s*\{[^{}]*\}", "", s)
+              if "compilerOptions" not in s:
+                  s += block
+              f.write_text(s)
+              print("patched", f)
           PY
+          python3 /tmp/patch.py "$PROJ"
 
-      - name: Flutter Clean
-        shell: bash
+      - name: Notifikasi mulai
         run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          flutter --version
-          java -version
-
-          flutter clean
-
-      - name: Get Flutter Dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          flutter pub get
+          curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -d chat_id="${TG_CHAT}" \
+            --data-urlencode text="🚀 Build APK berjalan (job ${JOB_ID})" > /dev/null || true
 
       - name: Build APK Release
-        shell: bash
+        working-directory: ${{ steps.src.outputs.dir }}
         run: |
           set -euo pipefail
+          flutter --version
+          flutter config --no-analytics
+          flutter pub get
+          flutter build apk --release --android-skip-build-dependency-validation 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-          cd "$PROJECT_DIR"
-
-          flutter build apk --release
-
-          echo "APK build berhasil."
-
-      - name: Prepare APK
-        shell: bash
+      - name: Cari APK
+        id: apk
         run: |
           set -euo pipefail
+          APK=$(find extracted -path "*build/app/outputs/flutter-apk/app-release.apk" | head -n1)
+          [ -n "$APK" ] || APK=$(find extracted -name "*.apk" -path "*release*" | head -n1)
+          [ -n "$APK" ] || { echo "APK tidak ditemukan"; exit 1; }
+          NAME="${APP_NAME:-app}"
+          NAME="${NAME//[^A-Za-z0-9_-]/_}"
+          OUT="${NAME}-${JOB_ID}.apk"
+          cp "$APK" "$OUT"
+          echo "file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$OUT")" >> "$GITHUB_OUTPUT"
 
-          mkdir -p "$GITHUB_WORKSPACE/apk-output"
-
-          APK_DIR="$PROJECT_DIR/build/app/outputs/flutter-apk"
-
-          if [ ! -d "$APK_DIR" ]; then
-            echo "ERROR: APK directory tidak ditemukan."
-            exit 1
-          fi
-
-          find "$APK_DIR" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.apk" \
-            -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
-
-          if ! compgen -G "$GITHUB_WORKSPACE/apk-output/*.apk" > /dev/null; then
-            echo "ERROR: APK tidak berhasil dibuat."
-            exit 1
-          fi
-
-          ls -lh "$GITHUB_WORKSPACE/apk-output/"
-
-      - name: Upload APK Artifact
+      - name: Simpan Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.jobId }}
-          path: apk-output/*.apk
-          if-no-files-found: error
-          retention-days: 1
+          name: apk-${{ inputs.job_id }}
+          path: ${{ steps.apk.outputs.file }}
+          retention-days: 7
 
-      - name: Build Summary
-        if: always()
-        shell: bash
+      - name: Kirim APK ke Telegram
+        env:
+          APK_FILE: ${{ steps.apk.outputs.file }}
+          APK_SIZE: ${{ steps.apk.outputs.size }}
         run: |
-          {
-            echo "## Flutter APK Build"
-            echo ""
-            echo "- Job ID: ${{ inputs.jobId }}"
-            echo "- User ID: ${{ inputs.userId }}"
-            echo "- Repository: ${{ github.repository }}"
-            echo "- Worker: ${{ github.workflow }}"
-            echo "- Status: ${{ job.status }}"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if [ "$APK_SIZE" -gt 50000000 ]; then
+            curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d chat_id="${TG_CHAT}" \
+              --data-urlencode text="✅ Build sukses, tapi APK > 50 MB (batas Telegram). Ambil di Artifacts: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          else
+            curl -fsS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" \
+              -F chat_id="${TG_CHAT}" \
+              -F document=@"${APK_FILE}" \
+              -F caption="✅ Build Sukses (job ${JOB_ID})"
+          fi
+
+      - name: Notifikasi gagal
+        if: failure()
+        run: |
+          TAIL=$(tail -n 25 build.log 2>/dev/null | cut -c1-120 | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g' || true)
+          curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -d chat_id="${TG_CHAT}" \
+            -d parse_mode=HTML \
+            --data-urlencode text="❌ Build Gagal (job ${JOB_ID})
+          <pre>${TAIL}</pre>" > /dev/null || true
