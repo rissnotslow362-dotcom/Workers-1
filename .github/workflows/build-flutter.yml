@@ -60,7 +60,6 @@ jobs:
           set -euo pipefail
 
           echo "Reading build payload..."
-
           echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
 
           echo "Payload fields:"
@@ -93,7 +92,6 @@ jobs:
 
           echo "HTTP status: $HTTP_CODE"
           echo "Downloaded size: $(stat -c%s project.zip) bytes"
-          echo "File type:"
           file project.zip
 
           if [ "$HTTP_CODE" != "200" ]; then
@@ -104,7 +102,6 @@ jobs:
 
           if ! unzip -tq project.zip; then
             echo "::error::Downloaded response is not a valid ZIP"
-            echo "Response preview:"
             head -c 2000 project.zip
             exit 1
           fi
@@ -129,15 +126,11 @@ jobs:
 
           if [ -z "$PUBSPEC" ]; then
             echo "::error::Flutter pubspec.yaml not found"
-
-            echo "Extracted files:"
             find project -maxdepth 5 -type f | head -100
-
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           echo "Flutter project found: $PROJECT_DIR"
@@ -182,12 +175,63 @@ jobs:
           systemProp.org.gradle.internal.repository.initial.backoff=1000
           EOF
 
+      # FIX: Gradle Wrapper version validation
+      - name: Fix Gradle Wrapper Version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ ! -f "$WRAPPER" ]; then
+            echo "::error::Gradle wrapper properties not found"
+            exit 1
+          fi
+
+          echo "Current Gradle Wrapper:"
+          cat "$WRAPPER"
+
+          CURRENT_URL=$(grep '^distributionUrl=' "$WRAPPER" || true)
+
+          if [ -z "$CURRENT_URL" ]; then
+            echo "::error::Gradle distributionUrl missing"
+            exit 1
+          fi
+
+          CURRENT_VERSION=$(echo "$CURRENT_URL" | grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?-' | head -1 | sed 's/gradle-//;s/-$//')
+
+          if [ -z "$CURRENT_VERSION" ]; then
+            echo "::error::Cannot detect Gradle version"
+            exit 1
+          fi
+
+          echo "Detected Gradle version: $CURRENT_VERSION"
+
+          if [ "$(printf '%s\n' 9.3.1 "$CURRENT_VERSION" | sort -V | head -n1)" != "9.3.1" ]; then
+            echo "Upgrading Gradle Wrapper to 9.3.1"
+
+            sed -i \
+              's#^distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-bin.zip#' \
+              "$WRAPPER"
+          fi
+
+          echo "Final Gradle Wrapper:"
+          cat "$WRAPPER"
+
       - name: Build Release APK
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$PROJECT_DIR"
+
+          echo "Flutter version:"
+          flutter --version
+
+          echo "Gradle wrapper version:"
+          grep distributionUrl android/gradle/wrapper/gradle-wrapper.properties
 
           for attempt in 1 2 3; do
             echo "Release APK build attempt $attempt"
@@ -218,6 +262,7 @@ jobs:
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
 
           echo "APK successfully generated."
+          ls -lh "$GITHUB_WORKSPACE/output/app-release.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
