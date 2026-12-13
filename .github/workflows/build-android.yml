@@ -1,172 +1,487 @@
-name: Build Android APK
-
-run-name: Build job-${{ inputs.job_id }}
+name: Web2APK
 
 on:
   workflow_dispatch:
     inputs:
-      job_id:
-        description: "ID job"
-        required: false
-        default: "manual"
-      source_url:
-        description: "URL zip proyek (opsional)"
-        required: false
-        default: ""
+      web_url:
+        description: 'URL Website'
+        required: true
       app_name:
-        description: "Nama aplikasi (opsional)"
-        required: false
-        default: ""
-      chat_id:
-        description: "Chat ID Telegram (opsional)"
-        required: false
-        default: ""
-
-permissions:
-  contents: read
+        description: 'Nama Aplikasi'
+        required: true
+      icon_url:
+        description: 'Icon Url'
+        required: true
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TG_CHAT: ${{ inputs.chat_id != '' && inputs.chat_id || secrets.TELEGRAM_CHAT_ID }}
-      JOB_ID: ${{ inputs.job_id }}
-      APP_NAME: ${{ inputs.app_name }}
-      SOURCE_URL: ${{ inputs.source_url }}
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Siapkan source proyek
-        id: src
-        run: |
-          set -euo pipefail
-          mkdir -p extracted
-          if [ -n "${SOURCE_URL}" ]; then
-            curl -fL --retry 3 "${SOURCE_URL}" -o src.zip
-            rm -rf extracted/*
-            unzip -q src.zip -d extracted
-          elif [ -z "$(ls -A extracted 2>/dev/null)" ]; then
-            ZIP=$(ls ./*.zip uploads/*.zip 2>/dev/null | head -n1 || true)
-            [ -n "$ZIP" ] || { echo "Tidak ada source"; exit 1; }
-            unzip -q "$ZIP" -d extracted
-          fi
-          GW=$(find extracted -name gradlew -not -path "*/.*" | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
-          [ -n "$GW" ] || { echo "gradlew tidak ditemukan"; exit 1; }
-          DIR=$(dirname "$GW")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: stable
+          cache: true
 
-      - name: Tambal Gradle untuk AGP 9 / Kotlin 2.x
-        env:
-          PROJ: ${{ steps.src.outputs.dir }}
+      - name: Create Flutter Project
         run: |
-          set -euo pipefail
-          cat > /tmp/patch.py <<'PY'
-          import re, sys, pathlib
-          root = pathlib.Path(sys.argv[1])
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          PKG=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '_' | tr -cd '[:alnum:]_')
+          flutter create --org com.webapk --project-name "$PKG" myapp
 
-          props = root / "gradle.properties"
-          text = props.read_text() if props.exists() else ""
-          wanted = {
-              "android.newDsl": "false",
-              "android.builtInKotlin": "false",
-              "org.gradle.jvmargs": "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
-              "android.useAndroidX": "true",
+      - name: Add Assets and Dependencies
+        run: |
+          cd myapp
+          flutter pub add webview_flutter
+          flutter pub add flutter_launcher_icons
+          flutter pub add connectivity_plus
+
+          # Menambahkan konfigurasi assets ke baris paling bawah untuk menghindari error indentasi YAML
+          echo "  assets:" >> pubspec.yaml
+          echo "    - assets/icon/" >> pubspec.yaml
+
+      - name: Write main.dart
+        run: |
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          WEB_URL="${{ github.event.inputs.web_url }}"
+
+          cat > myapp/lib/main.dart << 'DART'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+          import 'package:connectivity_plus/connectivity_plus.dart';
+          import 'dart:async';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: Brightness.dark,
+            ));
+            runApp(const MyApp());
           }
-          for k, v in wanted.items():
-              if re.search(r"^" + re.escape(k) + r"\s*=", text, re.M):
-                  text = re.sub(r"^" + re.escape(k) + r"\s*=.*$", f"{k}={v}", text, flags=re.M)
-              else:
-                  text += ("" if text.endswith("\n") or not text else "\n") + f"{k}={v}\n"
-          props.write_text(text)
 
-          block = ("\nkotlin {\n    compilerOptions {\n"
-                   "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)\n"
-                   "    }\n}\n")
-          for f in list(root.rglob("build.gradle.kts")) + list(root.rglob("build.gradle")):
-              if "/build/" in str(f) or "/.gradle/" in str(f):
-                  continue
-              s = f.read_text()
-              if "kotlinOptions" not in s:
-                  continue
-              s = re.sub(r"kotlinOptions\s*\{[^{}]*\}", "", s)
-              if "compilerOptions" not in s:
-                  s += block
-              f.write_text(s)
-              print("patched", f)
-          PY
-          python3 /tmp/patch.py "$PROJ"
+          class MyApp extends StatelessWidget {
+            const MyApp({super.key});
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: r'$APP_NAME',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true, primarySwatch: Colors.blue),
+                home: const SplashScreen(),
+              );
+            }
+          }
 
-      - name: Notifikasi mulai
+          class SplashScreen extends StatefulWidget {
+            const SplashScreen({super.key});
+            @override
+            State<SplashScreen> createState() => _SplashScreenState();
+          }
+
+          class _SplashScreenState extends State<SplashScreen>
+              with TickerProviderStateMixin {
+            late AnimationController _fadeController;
+            late AnimationController _scaleController;
+            late AnimationController _dotController;
+            late Animation<double> _fadeAnim;
+            late Animation<double> _scaleAnim;
+            late Animation<double> _dot1Anim;
+            late Animation<double> _dot2Anim;
+            late Animation<double> _dot3Anim;
+            
+            bool _isChecking = false;
+            bool _dialogShown = false;
+
+            @override
+            void initState() {
+              super.initState();
+
+              _fadeController = AnimationController(
+                vsync: this,
+                duration: const Duration(milliseconds: 800),
+              );
+              _scaleController = AnimationController(
+                vsync: this,
+                duration: const Duration(milliseconds: 800),
+              );
+              _dotController = AnimationController(
+                vsync: this,
+                duration: const Duration(milliseconds: 1200),
+              )..repeat();
+
+              _fadeAnim = Tween<double>(begin: 0.0, end: 1.0).animate(
+                CurvedAnimation(parent: _fadeController, curve: Curves.easeOut),
+              );
+              _scaleAnim = Tween<double>(begin: 0.75, end: 1.0).animate(
+                CurvedAnimation(parent: _scaleController, curve: Curves.easeOutBack),
+              );
+
+              _dot1Anim = TweenSequence([
+                TweenSequenceItem(tween: Tween<double>(begin: 0.3, end: 1.0), weight: 1),
+                TweenSequenceItem(tween: Tween<double>(begin: 1.0, end: 0.3), weight: 1),
+                TweenSequenceItem(tween: ConstantTween<double>(0.3), weight: 1),
+              ]).animate(CurvedAnimation(parent: _dotController, curve: Curves.easeInOut));
+
+              _dot2Anim = TweenSequence([
+                TweenSequenceItem(tween: ConstantTween<double>(0.3), weight: 1),
+                TweenSequenceItem(tween: Tween<double>(begin: 0.3, end: 1.0), weight: 1),
+                TweenSequenceItem(tween: Tween<double>(begin: 1.0, end: 0.3), weight: 1),
+              ]).animate(CurvedAnimation(parent: _dotController, curve: Curves.easeInOut));
+
+              _dot3Anim = TweenSequence([
+                TweenSequenceItem(tween: Tween<double>(begin: 1.0, end: 0.3), weight: 1),
+                TweenSequenceItem(tween: ConstantTween<double>(0.3), weight: 1),
+                TweenSequenceItem(tween: Tween<double>(begin: 0.3, end: 1.0), weight: 1),
+              ]).animate(CurvedAnimation(parent: _dotController, curve: Curves.easeInOut));
+
+              _fadeController.forward();
+              _scaleController.forward();
+
+              Timer(const Duration(milliseconds: 1500), () {
+                _checkConnectionAndNavigate();
+              });
+            }
+
+            Future<void> _checkConnectionAndNavigate() async {
+              if (_isChecking) return;
+              setState(() {
+                _isChecking = true;
+              });
+
+              await Future.delayed(const Duration(milliseconds: 1000));
+
+              var connectivityResult = await (Connectivity().checkConnectivity());
+              if (connectivityResult.every((r) => r == ConnectivityResult.none)) {
+                setState(() {
+                  _isChecking = false;
+                });
+                _showNoConnectionDialog();
+              } else {
+                if (mounted) {
+                  Navigator.pushReplacement(
+                    context,
+                    PageRouteBuilder(
+                      transitionDuration: const Duration(milliseconds: 500),
+                      pageBuilder: (_, __, ___) => const WebViewPage(),
+                      transitionsBuilder: (_, anim, __, child) =>
+                          FadeTransition(opacity: anim, child: child),
+                    ),
+                  );
+                }
+              }
+            }
+
+            void _showNoConnectionDialog() {
+              if (!mounted || _dialogShown) return;
+              setState(() {
+                _dialogShown = true;
+              });
+              showDialog(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => AlertDialog(
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  title: const Row(
+                    children: [
+                      Icon(Icons.wifi_off, color: Colors.red),
+                      SizedBox(width: 8),
+                      Text('Gagal Terhubung'),
+                    ],
+                  ),
+                  content: const Text(
+                    'Tidak ada koneksi internet. Periksa jaringan kamu dan coba lagi.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        setState(() {
+                          _dialogShown = false;
+                        });
+                        _checkConnectionAndNavigate();
+                      },
+                      child: const Text('Coba Lagi'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            @override
+            void dispose() {
+              _fadeController.dispose();
+              _scaleController.dispose();
+              _dotController.dispose();
+              super.dispose();
+            }
+
+            Widget _buildDot(Animation<double> anim, Color color) {
+              return AnimatedBuilder(
+                animation: anim,
+                builder: (_, __) => Opacity(
+                  opacity: anim.value,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                  ),
+                ),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final size = MediaQuery.of(context).size;
+              return Scaffold(
+                body: Container(
+                  width: size.width,
+                  height: size.height,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xFFf0f4ff), Color(0xFFe8f5e9)],
+                    ),
+                  ),
+                  child: FadeTransition(
+                    opacity: _fadeAnim,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Spacer(flex: 3),
+                        ScaleTransition(
+                          scale: _scaleAnim,
+                          child: Container(
+                            width: 140,
+                            height: 140,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(32),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withOpacity(0.15),
+                                  blurRadius: 30,
+                                  offset: const Offset(0, 10),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(32),
+                              child: Image.asset(
+                                'assets/icon/icon.png',
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    const Icon(Icons.android, size: 80, color: Colors.green),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 28),
+                        Text(
+                          r'$APP_NAME',
+                          style: const TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF1a1a2e),
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                        const Spacer(flex: 3),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            _buildDot(_dot1Anim, const Color(0xFF4A90E2)),
+                            const SizedBox(width: 8),
+                            _buildDot(_dot2Anim, const Color(0xFF4A90E2)),
+                            const SizedBox(width: 8),
+                            _buildDot(_dot3Anim, const Color(0xFF4A90E2)),
+                          ],
+                        ),
+                        const SizedBox(height: 48),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+
+          class WebViewPage extends StatefulWidget {
+            const WebViewPage({super.key});
+            @override
+            State<WebViewPage> createState() => _WebViewPageState();
+          }
+
+          class _WebViewPageState extends State<WebViewPage> {
+            late final WebViewController _controller;
+            late final Connectivity _connectivity;
+            StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+            bool _dialogShown = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _connectivity = Connectivity();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(Colors.white)
+                ..setNavigationDelegate(NavigationDelegate(
+                  onWebResourceError: (error) {
+                    if (error.isForMainFrame == true) _showNoConnectionDialog();
+                  },
+                ))
+                ..loadRequest(Uri.parse(r'$WEB_URL'));
+
+              _connectivitySub = _connectivity.onConnectivityChanged.listen((results) {
+                if (results.every((r) => r == ConnectivityResult.none)) {
+                  _showNoConnectionDialog();
+                }
+              });
+            }
+
+            @override
+            void dispose() {
+              _connectivitySub?.cancel();
+              super.dispose();
+            }
+
+            void _showNoConnectionDialog() {
+              if (!mounted || _dialogShown) return;
+              setState(() {
+                _dialogShown = true;
+              });
+              showDialog(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => AlertDialog(
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  title: const Row(
+                    children: [
+                      Icon(Icons.wifi_off, color: Colors.red),
+                      SizedBox(width: 8),
+                      Text('Gagal Terhubung'),
+                    ],
+                  ),
+                  content: const Text(
+                    'Tidak ada koneksi internet. Periksa jaringan kamu dan coba lagi.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        setState(() {
+                          _dialogShown = false;
+                        });
+                        _controller.reload();
+                      },
+                      child: const Text('Coba Lagi'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvoked: (didPop) async {
+                  if (didPop) return;
+                  if (await _controller.canGoBack()) {
+                    await _controller.goBack();
+                  } else {
+                    SystemNavigator.pop();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                    child: WebViewWidget(controller: _controller),
+                  ),
+                ),
+              );
+            }
+          }
+          DART
+
+          # Mengubah pembatas slash (/) menjadi pagar (#) agar link HTTP tidak merusak regex sed
+          sed -i "s#r'\$APP_NAME'#'$APP_NAME'#g" myapp/lib/main.dart
+          sed -i "s#r'\$WEB_URL'#'$WEB_URL'#g" myapp/lib/main.dart
+
+      - name: Fix Android Permissions and App Name
         run: |
-          curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            -d chat_id="${TG_CHAT}" \
-            --data-urlencode text="🚀 Build APK berjalan (job ${JOB_ID})" > /dev/null || true
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          MANIFEST="myapp/android/app/src/main/AndroidManifest.xml"
+          
+          sed -i '/<manifest xmlns:android/a\    <uses-permission android:name="android.permission.INTERNET"\/>' $MANIFEST
+          sed -i '/<manifest xmlns:android/a\    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"\/>' $MANIFEST
+          sed -i "s/android:label=\"[^\"]*\"/android:label=\"$APP_NAME\"/" $MANIFEST
 
-      - name: Build APK Release
-        working-directory: ${{ steps.src.outputs.dir }}
+      - name: Setup Network Security (Allow HTTP)
         run: |
-          set -euo pipefail
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          mkdir -p myapp/android/app/src/main/res/xml
+          cat > myapp/android/app/src/main/res/xml/network_security_config.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <base-config cleartextTrafficPermitted="true">
+              <trust-anchors>
+                <certificates src="system"/>
+              </trust-anchors>
+            </base-config>
+          </network-security-config>
+          EOF
+          
+          sed -i 's/<application/<application android:networkSecurityConfig="@xml\/network_security_config"/' \
+            myapp/android/app/src/main/AndroidManifest.xml
 
-      - name: Cari APK
-        id: apk
+      - name: Download and Sanitize Icon
         run: |
-          set -euo pipefail
-          APK=$(find extracted -path "*outputs/apk/release/*.apk" | head -n1)
-          [ -n "$APK" ] || APK=$(find extracted -name "*.apk" -path "*release*" | head -n1)
-          [ -n "$APK" ] || { echo "APK tidak ditemukan"; exit 1; }
-          NAME="${APP_NAME:-app}"
-          NAME="${NAME//[^A-Za-z0-9_-]/_}"
-          OUT="${NAME}-${JOB_ID}.apk"
-          cp "$APK" "$OUT"
-          echo "file=$OUT" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -c%s "$OUT")" >> "$GITHUB_OUTPUT"
+          mkdir -p myapp/assets/icon
+          sudo apt-get install -y imagemagick
 
-      - name: Simpan Artifact
+          curl -L \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/octet-stream" \
+            "${{ github.event.inputs.icon_url }}" \
+            -o myapp/assets/icon/icon_raw
+
+          # Mengubah gambar menjadi format PNG 1024x1024 yang valid
+          convert myapp/assets/icon/icon_raw \
+            -background transparent \
+            -gravity center \
+            -resize 1024x1024 \
+            -extent 1024x1024 \
+            myapp/assets/icon/icon.png
+
+      - name: Write launcher icons config
+        run: |
+          cat > myapp/flutter_launcher_icons.yaml << 'EOF'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon/icon.png"
+            min_sdk_android: 21
+          EOF
+
+      - name: Generate Icons
+        run: |
+          cd myapp
+          dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
+
+      - name: Build APK
+        run: |
+          cd myapp
+          flutter build apk --release
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.job_id }}
-          path: ${{ steps.apk.outputs.file }}
-          retention-days: 7
-
-      - name: Kirim APK ke Telegram
-        env:
-          APK_FILE: ${{ steps.apk.outputs.file }}
-          APK_SIZE: ${{ steps.apk.outputs.size }}
-        run: |
-          set -euo pipefail
-          if [ "$APK_SIZE" -gt 50000000 ]; then
-            curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              -d chat_id="${TG_CHAT}" \
-              --data-urlencode text="✅ Build sukses, tapi APK > 50 MB. Ambil di Artifacts: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          else
-            curl -fsS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" \
-              -F chat_id="${TG_CHAT}" \
-              -F document=@"${APK_FILE}" \
-              -F caption="✅ Build Sukses (job ${JOB_ID})"
-          fi
-
-      - name: Notifikasi gagal
-        if: failure()
-        run: |
-          TAIL=$(tail -n 25 build.log 2>/dev/null | cut -c1-120 | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g' || true)
-          curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            -d chat_id="${TG_CHAT}" \
-            -d parse_mode=HTML \
-            --data-urlencode text="❌ Build Gagal (job ${JOB_ID})
-          <pre>${TAIL}</pre>" > /dev/null || true
+          name: web2apk-release
+          path: myapp/build/app/outputs/flutter-apk/app-release.apk
