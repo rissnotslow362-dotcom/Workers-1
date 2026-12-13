@@ -63,20 +63,14 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-          echo "Accepting Android SDK licenses..."
-
           set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           set -o pipefail
-
-          echo "Installing Android SDK packages..."
 
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "platforms;android-36"
-
-          echo "Android SDK installation completed"
 
           flutter doctor -v
 
@@ -84,7 +78,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           flutter --version
           dart --version
           java -version
@@ -104,7 +97,7 @@ jobs:
             /tmp/payload.json)
 
           if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "::error::Missing project ZIP URL in payload"
+            echo "::error::Missing project ZIP URL"
             exit 1
           fi
 
@@ -130,14 +123,10 @@ jobs:
 
           curl "${CURL_ARGS[@]}" "$ZIP_URL" -o project.zip
 
-          if ! unzip -tq project.zip; then
-            echo "::error::Invalid project ZIP"
-            exit 1
-          fi
-
+          unzip -tq project.zip
           unzip -q project.zip -d project
 
-          echo "Project downloaded and extracted"
+          echo "Project downloaded successfully"
 
       - name: Locate Flutter Project
         shell: bash
@@ -153,7 +142,6 @@ jobs:
 
           if [ -z "$PUBSPEC" ]; then
             echo "::error::pubspec.yaml not found"
-            find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
@@ -163,7 +151,7 @@ jobs:
 
           echo "Flutter project: $PROJECT_DIR"
 
-      - name: Align Android Build Tools
+      - name: Configure Maven Central Mirror
         shell: bash
         run: |
           set -euo pipefail
@@ -175,105 +163,50 @@ jobs:
           import re
 
           root = Path("android")
-
-          if not root.exists():
-              raise SystemExit("Android directory not found")
-
-          files = (
-              list(root.rglob("*.gradle")) +
-              list(root.rglob("*.gradle.kts"))
+          mirror = (
+              'maven { url = uri('
+              '"https://maven-central.storage-download.googleapis.com/maven2") }'
           )
 
-          for path in files:
-              original = path.read_text(errors="ignore")
-              text = original
+          count = 0
 
-              text = re.sub(
-                  r'(["\']com\.android\.(?:application|library)["\']\s+version\s+["\'])[^"\']+(["\'])',
-                  r'\g<1>9.1.1\2',
-                  text
-              )
-
-              text = re.sub(
-                  r'(com\.android\.tools\.build:gradle:)[0-9][^\'"\s]*',
-                  r'\g<1>9.1.1',
-                  text
-              )
-
-              text = re.sub(
-                  r'((?:id\s*\(\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\)|'
-                  r'["\']org\.jetbrains\.kotlin\.android["\']|'
-                  r'kotlin\s*\(\s*["\']android["\']\s*\))\s*version\s*["\'])[^"\']+(["\'])',
-                  r'\g<1>2.4.10\2',
-                  text
-              )
-
-              text = re.sub(
-                  r'(org\.jetbrains\.kotlin:kotlin-gradle-plugin:)[0-9][^\'"\s]*',
-                  r'\g<1>2.4.10',
-                  text
-              )
-
-              if text != original:
-                  path.write_text(text)
-                  print("Updated:", path)
-
-          for path in root.rglob("libs.versions.toml"):
-              original = path.read_text(errors="ignore")
-              text = original
-
-              text = re.sub(
-                  r'(?m)^(\s*(?:agp|androidGradlePlugin)\s*=\s*")[^"]+(")',
-                  r'\g<1>9.1.1\2',
-                  text
-              )
-
-              text = re.sub(
-                  r'(?m)^(\s*kotlin\s*=\s*")[^"]+(")',
-                  r'\g<1>2.4.10\2',
-                  text
-              )
-
-              if text != original:
-                  path.write_text(text)
-                  print("Updated version catalog:", path)
-
-          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
-
-          if wrapper.exists():
-              text = wrapper.read_text(errors="ignore")
-
-              text = re.sub(
-                  r'distributionUrl=.*',
-                  'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip',
-                  text
-              )
-
-              wrapper.write_text(text)
-              print("Updated Gradle Wrapper")
-
-          props = root / "gradle.properties"
-
-          current = (
-              props.read_text(errors="ignore")
-              if props.exists()
-              else ""
-          )
-
-          for key, value in (
-              ("android.builtInKotlin", "false"),
-              ("android.newDsl", "false"),
+          for path in (
+              list(root.rglob("settings.gradle")) +
+              list(root.rglob("settings.gradle.kts")) +
+              list(root.rglob("build.gradle")) +
+              list(root.rglob("build.gradle.kts"))
           ):
-              if not re.search(
-                  rf'(?m)^\s*{re.escape(key)}\s*=',
-                  current
-              ):
-                  current += f"\n{key}={value}\n"
+              original = path.read_text(errors="ignore")
 
-          props.write_text(current)
+              pattern = r'(?m)^([ \t]*)mavenCentral\s*\(\s*\)'
 
-          print("Android configuration prepared")
+              if "maven-central.storage-download.googleapis.com" in original:
+                  continue
+
+              updated, replacements = re.subn(
+                  pattern,
+                  lambda match: match.group(1) + mirror + "\n" +
+                                match.group(0),
+                  original
+              )
+
+              if replacements:
+                  path.write_text(updated)
+                  count += replacements
+                  print("Mirror added:", path)
+
+          print("Total Maven Central mirror entries:", count)
           PY
+
+      - name: Cache Gradle Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -292,14 +225,36 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          echo "Starting Flutter release build"
+          mkdir -p "$GITHUB_WORKSPACE/output"
 
-          set -o pipefail
+          BUILD_STATUS=1
 
-          flutter build apk --release -v 2>&1 \
-            | tee "$RUNNER_TEMP/flutter-build.log"
+          for attempt in 1 2 3; do
+            echo "================================"
+            echo "APK BUILD ATTEMPT $attempt / 3"
+            echo "================================"
 
-          BUILD_STATUS=${PIPESTATUS[0]}
+            set +e
+
+            flutter build apk --release -v 2>&1 \
+              | tee "$RUNNER_TEMP/flutter-build.log"
+
+            BUILD_STATUS=${PIPESTATUS[0]}
+
+            set -e
+
+            if [ "$BUILD_STATUS" -eq 0 ]; then
+              break
+            fi
+
+            echo "Build attempt $attempt failed"
+
+            if [ "$attempt" -lt 3 ]; then
+              WAIT=$((attempt * 30))
+              echo "Retrying after ${WAIT} seconds..."
+              sleep "$WAIT"
+            fi
+          done
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
             echo "::error::Flutter APK build failed"
@@ -311,8 +266,6 @@ jobs:
 
             exit "$BUILD_STATUS"
           fi
-
-          mkdir -p "$GITHUB_WORKSPACE/output"
 
           APK=$(find build/app/outputs \
             -type f \
@@ -328,7 +281,6 @@ jobs:
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
 
           echo "APK successfully built"
-
           ls -lh "$GITHUB_WORKSPACE/output/app-release.apk"
 
       - name: Upload APK Artifact
