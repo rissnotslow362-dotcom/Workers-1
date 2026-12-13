@@ -49,6 +49,7 @@ jobs:
           import os
 
           raw = os.environ.get("PAYLOAD_JSON", "")
+
           try:
               data = json.loads(raw)
           except Exception as e:
@@ -70,7 +71,10 @@ jobs:
                   "zip_url", "zipUrl",
                   "download_url", "downloadUrl"
               ),
-              "app_name": get("app_name", "appName", "name", default="app"),
+              "app_name": get(
+                  "app_name", "appName", "name",
+                  default="app"
+              ),
               "package_name": get(
                   "package_name", "packageName", "package"
               ),
@@ -79,8 +83,9 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               for key, value in values.items():
-                  delimiter = "PAYLOAD_EOF"
-                  f.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
+                  f.write(f"{key}<<PAYLOAD_EOF\n")
+                  f.write(value + "\n")
+                  f.write("PAYLOAD_EOF\n")
 
           print("Payload berhasil dibaca")
           print("Source URL tersedia:", bool(values["source_url"]))
@@ -88,11 +93,10 @@ jobs:
           PY
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
