@@ -54,16 +54,12 @@ jobs:
         shell: bash
         run: |
           set -e
+          set +o pipefail
 
           echo "Checking Android SDK..."
 
-          if [ -z "$ANDROID_HOME" ]; then
-            echo "ANDROID_HOME is missing"
-            exit 1
-          fi
-
-          if [ ! -d "$ANDROID_HOME" ]; then
-            echo "Android SDK directory not found"
+          if [ -z "$ANDROID_HOME" ] || [ ! -d "$ANDROID_HOME" ]; then
+            echo "Android SDK not found"
             exit 1
           fi
 
@@ -73,11 +69,11 @@ jobs:
 
           yes | flutter doctor --android-licenses
 
-          echo "Verifying Android SDK licenses..."
+          echo "Verifying Flutter Android toolchain..."
 
           flutter doctor -v
 
-          echo "Android SDK licenses accepted"
+          echo "Android SDK configuration completed"
 
       - name: Read Build Payload
         id: payload
