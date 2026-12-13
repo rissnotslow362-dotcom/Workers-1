@@ -39,7 +39,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.24.5"
+          flutter-version: "3.50.3"
           channel: stable
           cache: true
 
@@ -148,7 +148,7 @@ jobs:
         if: steps.prepare.outputs.website_url == ''
         uses: ./.github/actions/flutter-build
         with:
-          flutter-version: "3.24.5"
+          flutter-version: "3.50.3"
           flutter-channel: stable
           java-version: "17"
           build-args: ${{ steps.prepare.outputs.build_args }}
