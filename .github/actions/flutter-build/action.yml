@@ -1,1 +1,89 @@
 
+name: Flutter Build and Publish APK
+description: Build Flutter project and publish APK artifact
+author: AndroidForge
+
+inputs:
+  flutter-version:
+    description: Flutter SDK version
+    required: false
+    default: "3.24.5"
+
+  flutter-channel:
+    description: Flutter channel
+    required: false
+    default: stable
+
+  java-version:
+    description: Java version
+    required: false
+    default: "17"
+
+  build-args:
+    description: Flutter build arguments
+    required: false
+    default: apk --release
+
+  artifact-name:
+    description: APK artifact name
+    required: false
+    default: app-release
+
+  working-directory:
+    description: Flutter project directory
+    required: false
+    default: .
+
+outputs:
+  apk-path:
+    description: Generated APK path
+    value: ${{ steps.find-apk.outputs.apk-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+
+    - name: Setup Flutter
+      uses: subosito/flutter-action@v2
+      with:
+        flutter-version: ${{ inputs.flutter-version }}
+        channel: ${{ inputs.flutter-channel }}
+        cache: true
+
+    - name: Flutter Doctor
+      shell: bash
+      run: flutter doctor -v
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: flutter pub get
+
+    - name: Build APK
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: flutter build ${{ inputs.build-args }}
+
+    - name: Find APK
+      id: find-apk
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        APK_PATH=$(find build/app/outputs/flutter-apk -type f -name "*.apk" | head -n 1)
+        if [ -z "$APK_PATH" ]; then
+          echo "APK tidak ditemukan!"
+          exit 1
+        fi
+        echo "apk-path=$APK_PATH" >> "$GITHUB_OUTPUT"
+
+    - name: Upload APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.working-directory }}/build/app/outputs/flutter-apk/*.apk
+        if-no-files-found: error
