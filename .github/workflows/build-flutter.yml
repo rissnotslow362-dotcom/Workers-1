@@ -59,11 +59,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Reading build payload..."
           echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
-
-          echo "Payload fields:"
-          jq -r 'keys[]' /tmp/build-payload.json
 
           ZIP_URL=$(jq -r \
             '.zipAssetUrl // .zip_url // .zipUrl // empty' \
@@ -75,8 +71,6 @@ jobs:
           fi
 
           mkdir -p project
-
-          echo "Downloading project archive..."
 
           HTTP_CODE=$(curl -sS -L \
             --retry 3 \
@@ -92,17 +86,14 @@ jobs:
 
           echo "HTTP status: $HTTP_CODE"
           echo "Downloaded size: $(stat -c%s project.zip) bytes"
-          file project.zip
 
           if [ "$HTTP_CODE" != "200" ]; then
             echo "::error::Download returned HTTP $HTTP_CODE"
-            head -c 2000 project.zip
             exit 1
           fi
 
           if ! unzip -tq project.zip; then
-            echo "::error::Downloaded response is not a valid ZIP"
-            head -c 2000 project.zip
+            echo "::error::Invalid ZIP archive"
             exit 1
           fi
 
@@ -115,8 +106,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Searching for pubspec.yaml..."
-
           PUBSPEC=$(find project \
             -maxdepth 10 \
             -type f \
@@ -126,7 +115,6 @@ jobs:
 
           if [ -z "$PUBSPEC" ]; then
             echo "::error::Flutter pubspec.yaml not found"
-            find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
@@ -134,7 +122,7 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Flutter project found: $PROJECT_DIR"
+          echo "Flutter project: $PROJECT_DIR"
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -147,7 +135,7 @@ jobs:
             echo "Flutter pub get attempt $attempt"
 
             if flutter pub get; then
-              break
+              exit 0
             fi
 
             if [ "$attempt" -eq 3 ]; then
@@ -209,15 +197,227 @@ jobs:
           echo "Current Gradle: $CURRENT_VERSION"
 
           if [ "$(printf '%s\n' 9.3.1 "$CURRENT_VERSION" | sort -V | head -n1)" != "9.3.1" ]; then
-            echo "Updating Gradle Wrapper to 9.3.1"
+            echo "Updating Gradle to 9.3.1"
 
             sed -i \
               's#^distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-bin.zip#' \
               "$WRAPPER"
           fi
 
-          echo "Final Gradle configuration:"
           cat "$WRAPPER"
+
+      - name: Fix Android Gradle Plugin Version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          export ANDROID_DIR="$PWD/android"
+
+          if [ ! -d "$ANDROID_DIR" ]; then
+            echo "::error::Android directory not found"
+            exit 1
+          fi
+
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ["ANDROID_DIR"])
+          target = "9.1.1"
+
+          def version_tuple(value):
+              match = re.match(r"^(\d+(?:\.\d+)+)", value)
+              if not match:
+                  return None
+              return tuple(int(x) for x in match.group(1).split("."))
+
+          def needs_update(value):
+              current = version_tuple(value)
+              minimum = version_tuple(target)
+              return current is not None and current < minimum
+
+          changed = []
+
+          # 1. Plugin declarations in Gradle files.
+          gradle_files = list(root.rglob("settings.gradle"))
+          gradle_files += list(root.rglob("settings.gradle.kts"))
+          gradle_files += list(root.rglob("build.gradle"))
+          gradle_files += list(root.rglob("build.gradle.kts"))
+
+          for path in gradle_files:
+              if ".gradle" in path.parts:
+                  continue
+
+              content = path.read_text()
+
+              def plugin_replace(match):
+                  old = match.group(2)
+                  if needs_update(old):
+                      print(f"AGP plugin: {path}: {old} -> {target}")
+                      return match.group(1) + target + match.group(3)
+                  return match.group(0)
+
+              content = re.sub(
+                  r"""((?:id\s*\(?\s*["']com\.android\.(?:application|library|test|dynamic-feature)["']\s*\)?\s*version\s*["']))([^"']+)(["'])""",
+                  plugin_replace,
+                  content
+              )
+
+              def classpath_replace(match):
+                  old = match.group(2)
+                  if needs_update(old):
+                      print(f"AGP classpath: {path}: {old} -> {target}")
+                      return match.group(1) + target + match.group(3)
+                  return match.group(0)
+
+              content = re.sub(
+                  r"""(["']com\.android\.tools\.build:gradle:)([^"']+)(["'])""",
+                  classpath_replace,
+                  content
+              )
+
+              path.write_text(content)
+
+          # 2. Gradle version catalogs.
+          for catalog in root.rglob("libs.versions.toml"):
+              content = catalog.read_text()
+              lines = content.splitlines()
+
+              plugin_sections = []
+              current_section = None
+              section_start = 0
+
+              for i, line in enumerate(lines):
+                  section = re.match(r"\s*\[([^\]]+)\]", line)
+                  if section:
+                      if current_section == "plugins":
+                          plugin_sections.append(
+                              (section_start, i)
+                          )
+                      current_section = section.group(1)
+                      section_start = i
+
+              if current_section == "plugins":
+                  plugin_sections.append((section_start, len(lines)))
+
+              keys_to_update = set()
+
+              for start, end in plugin_sections:
+                  block = "\n".join(lines[start:end])
+
+                  if not re.search(
+                      r'id\s*=\s*["\']com\.android\.(?:application|library|test|dynamic-feature)["\']',
+                      block
+                  ):
+                      continue
+
+                  ref = re.search(
+                      r'version\.ref\s*=\s*["\']([^"\']+)["\']',
+                      block
+                  )
+
+                  if ref:
+                      keys_to_update.add(ref.group(1))
+
+              in_versions = False
+
+              for i, line in enumerate(lines):
+                  section = re.match(r"\s*\[([^\]]+)\]", line)
+
+                  if section:
+                      in_versions = section.group(1) == "versions"
+                      continue
+
+                  if not in_versions:
+                      continue
+
+                  entry = re.match(
+                      r'^(\s*)([A-Za-z0-9_.-]+)\s*=\s*["\']([^"\']+)["\']',
+                      line
+                  )
+
+                  if not entry:
+                      continue
+
+                  key = entry.group(2)
+                  old = entry.group(3)
+
+                  if key in keys_to_update and needs_update(old):
+                      lines[i] = (
+                          entry.group(1) + key + ' = "' + target + '"'
+                      )
+                      print(
+                          f"Version catalog: {catalog}: "
+                          f"{key} {old} -> {target}"
+                      )
+
+              # Direct AGP plugin versions inside the catalog.
+              for start, end in plugin_sections:
+                  for i in range(start, end):
+                      if not re.search(
+                          r'id\s*=\s*["\']com\.android\.(?:application|library|test|dynamic-feature)["\']',
+                          lines[i]
+                      ):
+                          continue
+
+                      direct = re.search(
+                          r'version\s*=\s*["\']([^"\']+)["\']',
+                          lines[i]
+                      )
+
+                      if direct and needs_update(direct.group(1)):
+                          lines[i] = re.sub(
+                              r'(version\s*=\s*["\'])[^"\']+(["\'])',
+                              r'\g<1>' + target + r'\2',
+                              lines[i]
+                          )
+                          print(f"Version catalog direct AGP: {catalog}")
+
+              catalog.write_text("\n".join(lines) + "\n")
+
+          # 3. Check whether AGP is declared in the supported locations.
+          all_files = [
+              p for p in root.rglob("*")
+              if p.is_file() and (
+                  p.name.endswith(".gradle")
+                  or p.name.endswith(".gradle.kts")
+                  or p.name.endswith(".toml")
+              )
+          ]
+
+          found = False
+
+          for path in all_files:
+              content = path.read_text(errors="ignore")
+
+              if (
+                  "com.android.tools.build:gradle:" in content
+                  or re.search(
+                      r'com\.android\.(?:application|library|test|dynamic-feature)',
+                      content
+                  )
+              ):
+                  found = True
+
+          if not found:
+              print(
+                  "WARNING: AGP declaration not detected. "
+                  "The project may use a custom Gradle setup."
+              )
+
+          print("AGP compatibility patch completed.")
+          PY
+
+          echo "========== ANDROID GRADLE CONFIG =========="
+
+          find android -maxdepth 3 -type f \
+            \( -name "*.gradle" \
+            -o -name "*.gradle.kts" \
+            -o -name "*.toml" \) \
+            -print
 
       - name: Build Release APK
         shell: bash
@@ -229,24 +429,18 @@ jobs:
           echo "========== FLUTTER INFO =========="
           flutter --version
 
+          echo "========== JAVA INFO =========="
+          java -version
+
           echo "========== GRADLE INFO =========="
           cat android/gradle/wrapper/gradle-wrapper.properties
-
-          echo "========== ANDROID CONFIG =========="
-          find android -maxdepth 3 \
-            -type f \
-            \( -name "build.gradle" \
-            -o -name "build.gradle.kts" \
-            -o -name "settings.gradle" \
-            -o -name "settings.gradle.kts" \) \
-            -print
 
           echo "========== BUILD RELEASE APK =========="
 
           BUILD_SUCCESS=false
 
           for attempt in 1 2 3; do
-            echo "Release APK build attempt $attempt"
+            echo "Build attempt $attempt"
 
             if flutter build apk --release --no-pub -v \
               2>&1 | tee "/tmp/flutter-build-$attempt.log"; then
