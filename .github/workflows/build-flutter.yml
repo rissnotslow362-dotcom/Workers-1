@@ -50,7 +50,7 @@ jobs:
           channel: stable
           flutter-version: '3.50.3'
 
-      - name: Configure Android SDK
+      - name: Accept Android SDK Licenses
         shell: bash
         run: |
           set -e
@@ -69,15 +69,15 @@ jobs:
 
           echo "Android SDK: $ANDROID_HOME"
 
-          echo "Checking Android licenses..."
+          echo "Accepting Android SDK licenses..."
 
-          flutter doctor --android-licenses || true
+          yes | flutter doctor --android-licenses
 
-          echo "Checking Flutter Android toolchain..."
+          echo "Verifying Android SDK licenses..."
 
           flutter doctor -v
 
-          echo "Android SDK configuration completed"
+          echo "Android SDK licenses accepted"
 
       - name: Read Build Payload
         id: payload
