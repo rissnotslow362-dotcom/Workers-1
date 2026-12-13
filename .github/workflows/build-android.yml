@@ -39,25 +39,39 @@ jobs:
 
       - name: Download Project ZIP
         env:
-          ZIP_URL: ${{ fromJson(inputs.payload).zipAssetUrl }}
+          PAYLOAD: ${{ inputs.payload }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
+
+          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.assetApiUrl // .zipAssetUrl // empty')
+
+          if [ -z "$ZIP_URL" ]; then
+            echo "ERROR: ZIP URL not found!"
+            exit 1
+          fi
+
           curl -fL \
             -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
             "$ZIP_URL" \
             -o project.zip
+
+          test -s project.zip
+          file project.zip
 
       - name: Extract Project ZIP
         run: |
           set -e
+
+          unzip -t project.zip
           mkdir -p project
           unzip -q project.zip -d project
 
           GRADLE_FILE=$(find project -name gradlew -type f -print -quit)
 
           if [ -z "$GRADLE_FILE" ]; then
-            echo "gradlew not found!"
+            echo "ERROR: gradlew not found!"
             exit 1
           fi
 
@@ -66,28 +80,29 @@ jobs:
 
           chmod +x "$GRADLE_FILE"
 
+          echo "Android project detected: $PROJECT_DIR"
+
       - name: Check Gradle Wrapper
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           grep 'gradle-8.7-' gradle/wrapper/gradle-wrapper.properties
 
-      - name: Build Debug APK
+      - name: Build Release APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          ./gradlew --no-daemon assembleDebug
+          ./gradlew --no-daemon assembleRelease
 
       - name: Verify APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          find . -path "*/build/outputs/apk/*/*.apk" -type f
-
           APK=$(find . -path "*/build/outputs/apk/*/*.apk" -type f -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "APK not found!"
+            echo "ERROR: APK not found!"
             exit 1
           fi
 
+          echo "APK: $APK"
           ls -lh "$APK"
 
       - name: Upload APK Artifact
