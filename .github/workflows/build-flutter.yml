@@ -1,21 +1,21 @@
 
-name: Flutter Build APK
+name: Build Flutter APK
 
 run-name: Build ${{ inputs.jobId }}
 
-"on":
+on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: "Build job ID"
+        description: "Build Job ID"
         required: true
         type: string
       userId:
-        description: "Telegram user ID"
+        description: "Telegram User ID"
         required: true
         type: string
       payload:
-        description: "JSON payload from bot"
+        description: "Build Payload JSON"
         required: true
         type: string
 
@@ -28,39 +28,11 @@ concurrency:
 
 jobs:
   build:
+    name: Build Flutter Project
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
-    env:
-      JOB_ID: ${{ inputs.jobId }}
-      USER_ID: ${{ inputs.userId }}
-      PAYLOAD: ${{ inputs.payload }}
-
     steps:
-      - name: Parse payload
-        id: data
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "$PAYLOAD" | jq -e 'type == "object"' >/dev/null
-
-          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // .zip_url // .zipUrl // empty')
-          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // .build_type // "release"')
-
-          if [[ ! "$ZIP_URL" =~ ^https?:// ]]; then
-            echo "::error::URL ZIP Flutter tidak valid atau tidak ditemukan."
-            exit 1
-          fi
-
-          if [[ "$BUILD_TYPE" != "debug" && "$BUILD_TYPE" != "release" ]]; then
-            echo "::error::Build type harus debug atau release."
-            exit 1
-          fi
-
-          echo "zip_url=$ZIP_URL" >> "$GITHUB_OUTPUT"
-          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -76,53 +48,93 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Download ZIP from GitHub Release
+      - name: Read build payload
+        id: data
+        shell: bash
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+
+          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // .zip_url // .zipUrl // empty')
+          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // .build_type // "release"')
+
+          if [ -z "$ZIP_URL" ]; then
+            echo "ERROR: ZIP asset URL tidak ditemukan."
+            exit 1
+          fi
+
+          if [[ "$BUILD_TYPE" != "release" && "$BUILD_TYPE" != "debug" ]]; then
+            echo "ERROR: Build type harus release atau debug."
+            exit 1
+          fi
+
+          echo "zip_url=$ZIP_URL" >> "$GITHUB_OUTPUT"
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+
+      - name: Download Flutter ZIP
         env:
           ZIP_URL: ${{ steps.data.outputs.zip_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          curl -fL --retry 3 \
+          curl -fL \
+            --retry 3 \
+            --retry-delay 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
             "$ZIP_URL" \
             -o project.zip
 
-          test -s project.zip
-
-      - name: Extract Flutter project
-        run: |
-          set -euo pipefail
-
-          mkdir -p project
-          unzip -q project.zip -d project
-
-          if [ ! -f project/pubspec.yaml ]; then
-            shopt -s nullglob dotglob
-            entries=(project/*/)
-
-            if [ "${#entries[@]}" -eq 1 ] && [ -f "${entries[0]}pubspec.yaml" ]; then
-              tmp=$(mktemp -d)
-              cp -a "${entries[0]}." "$tmp/"
-              rm -rf project
-              mkdir -p project
-              cp -a "$tmp/." project/
-              rm -rf "$tmp"
-            fi
-          fi
-
-          if [ ! -f project/pubspec.yaml ]; then
-            echo "::error::pubspec.yaml tidak ditemukan. Pastikan ZIP berisi project Flutter."
+          if [ ! -s project.zip ]; then
+            echo "ERROR: File ZIP kosong atau gagal diunduh."
             exit 1
           fi
 
-      - name: Flutter doctor
-        run: flutter doctor -v
+          echo "ZIP downloaded successfully."
+          ls -lh project.zip
 
-      - name: Flutter pub get
+      - name: Extract Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p extracted project
+
+          unzip -q project.zip -d extracted
+
+          PROJECT_FILE=$(find extracted \
+            -maxdepth 5 \
+            -type f \
+            -name pubspec.yaml \
+            -print -quit)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: pubspec.yaml tidak ditemukan dalam ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          cp -a "$PROJECT_DIR"/. project/
+
+          if [ ! -f project/pubspec.yaml ]; then
+            echo "ERROR: Proyek Flutter tidak valid."
+            exit 1
+          fi
+
+          echo "Flutter project extracted successfully."
+
+      - name: Check Flutter project
         working-directory: project
-        run: flutter pub get
+        run: |
+          set -euo pipefail
+
+          flutter --version
+          flutter doctor -v
+
+          flutter pub get
 
       - name: Build APK
         working-directory: project
@@ -131,22 +143,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            flutter build apk --debug
-          else
+          if [ "$BUILD_TYPE" = "release" ]; then
             flutter build apk --release
+          else
+            flutter build apk --debug
           fi
 
       - name: Verify APK
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ steps.data.outputs.build_type }}
         run: |
           set -euo pipefail
-          ls -lah project/build/app/outputs/flutter-apk/
-          find project/build/app/outputs/flutter-apk/ -maxdepth 1 -type f -name "*.apk" | grep -q .
 
-      - name: Upload APK
+          if [ "$BUILD_TYPE" = "release" ]; then
+            APK_DIR="project/build/app/outputs/flutter-apk"
+            APK="$APK_DIR/app-release.apk"
+          else
+            APK_DIR="project/build/app/outputs/flutter-apk"
+            APK="$APK_DIR/app-debug.apk"
+          fi
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK tidak ditemukan."
+            find project/build -name "*.apk" -print || true
+            exit 1
+          fi
+
+          echo "APK build successful:"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
           path: project/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
