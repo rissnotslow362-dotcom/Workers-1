@@ -131,6 +131,7 @@ jobs:
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           echo "Flutter project found: $PROJECT_DIR"
@@ -175,7 +176,6 @@ jobs:
           systemProp.org.gradle.internal.repository.initial.backoff=1000
           EOF
 
-      # FIX: Gradle Wrapper version validation
       - name: Fix Gradle Wrapper Version
         shell: bash
         run: |
@@ -190,9 +190,6 @@ jobs:
             exit 1
           fi
 
-          echo "Current Gradle Wrapper:"
-          cat "$WRAPPER"
-
           CURRENT_URL=$(grep '^distributionUrl=' "$WRAPPER" || true)
 
           if [ -z "$CURRENT_URL" ]; then
@@ -200,59 +197,90 @@ jobs:
             exit 1
           fi
 
-          CURRENT_VERSION=$(echo "$CURRENT_URL" | grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?-' | head -1 | sed 's/gradle-//;s/-$//')
+          CURRENT_VERSION=$(echo "$CURRENT_URL" |
+            grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?-' |
+            head -1 | sed 's/gradle-//;s/-$//')
 
           if [ -z "$CURRENT_VERSION" ]; then
             echo "::error::Cannot detect Gradle version"
             exit 1
           fi
 
-          echo "Detected Gradle version: $CURRENT_VERSION"
+          echo "Current Gradle: $CURRENT_VERSION"
 
           if [ "$(printf '%s\n' 9.3.1 "$CURRENT_VERSION" | sort -V | head -n1)" != "9.3.1" ]; then
-            echo "Upgrading Gradle Wrapper to 9.3.1"
+            echo "Updating Gradle Wrapper to 9.3.1"
 
             sed -i \
               's#^distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.3.1-bin.zip#' \
               "$WRAPPER"
           fi
 
-          echo "Final Gradle Wrapper:"
+          echo "Final Gradle configuration:"
           cat "$WRAPPER"
 
       - name: Build Release APK
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           cd "$PROJECT_DIR"
 
-          echo "Flutter version:"
+          echo "========== FLUTTER INFO =========="
           flutter --version
 
-          echo "Gradle wrapper version:"
-          grep distributionUrl android/gradle/wrapper/gradle-wrapper.properties
+          echo "========== GRADLE INFO =========="
+          cat android/gradle/wrapper/gradle-wrapper.properties
+
+          echo "========== ANDROID CONFIG =========="
+          find android -maxdepth 3 \
+            -type f \
+            \( -name "build.gradle" \
+            -o -name "build.gradle.kts" \
+            -o -name "settings.gradle" \
+            -o -name "settings.gradle.kts" \) \
+            -print
+
+          echo "========== BUILD RELEASE APK =========="
+
+          BUILD_SUCCESS=false
 
           for attempt in 1 2 3; do
             echo "Release APK build attempt $attempt"
 
-            if flutter build apk --release --no-pub -v; then
+            if flutter build apk --release --no-pub -v \
+              2>&1 | tee "/tmp/flutter-build-$attempt.log"; then
+
+              BUILD_SUCCESS=true
               break
+
+            else
+              echo "Build attempt $attempt failed."
+
+              echo "========== ACTUAL ERROR =========="
+
+              grep -n -A 8 -B 5 -E \
+                "What went wrong:|Where:|Caused by:|FAILURE:|Could not|Error:" \
+                "/tmp/flutter-build-$attempt.log" \
+                | tail -150 || true
             fi
 
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::APK build failed after 3 attempts"
-              exit 1
+            if [ "$attempt" -lt 3 ]; then
+              echo "Retrying in 20 seconds..."
+              sleep 20
             fi
-
-            echo "Retrying in 20 seconds..."
-            sleep 20
           done
+
+          if [ "$BUILD_SUCCESS" != "true" ]; then
+            echo "::error::APK build failed after 3 attempts"
+            exit 1
+          fi
 
           APK="build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -f "$APK" ]; then
             echo "::error::Release APK not found"
+
             find build -name "*.apk" -type f || true
             exit 1
           fi
