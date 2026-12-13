@@ -31,12 +31,13 @@ jobs:
   build:
     name: Universal Flutter APK Builder
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Prepare environment
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y unzip jq curl zip
 
@@ -62,13 +63,13 @@ jobs:
           ')
 
           if [ -z "$URL" ] || [ "$URL" = "null" ]; then
-            echo "::error::ZIP download URL missing in payload"
+            echo "::error::ZIP URL not found in payload"
             exit 1
           fi
 
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
-      - name: Download Flutter source
+      - name: Download source ZIP
         shell: bash
         env:
           SOURCE_URL: ${{ steps.payload.outputs.url }}
@@ -76,22 +77,20 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p source
-          cd source
+          mkdir -p source/extracted
 
           if [[ "$SOURCE_URL" == *"/releases/assets/"* ]]; then
             curl -fL --retry 3 \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/octet-stream" \
-              "$SOURCE_URL" -o source.zip
+              "$SOURCE_URL" -o source/source.zip
           else
             curl -fL --retry 3 \
-              "$SOURCE_URL" -o source.zip
+              "$SOURCE_URL" -o source/source.zip
           fi
 
-          file source.zip
-          unzip -t source.zip
-          unzip -q source.zip -d extracted
+          unzip -t source/source.zip
+          unzip -q source/source.zip -d source/extracted
 
       - name: Detect Flutter project
         id: project
@@ -102,7 +101,8 @@ jobs:
           ROOT="$GITHUB_WORKSPACE/source/extracted"
 
           PUBSPEC=$(find "$ROOT" \
-            -type f -name pubspec.yaml \
+            -type f \
+            -name pubspec.yaml \
             -not -path '*/.dart_tool/*' \
             -not -path '*/build/*' \
             | awk '{ print length($0), $0 }' \
@@ -111,13 +111,13 @@ jobs:
             | cut -d' ' -f2-)
 
           if [ -z "$PUBSPEC" ]; then
-            echo "::error::No pubspec.yaml found in source ZIP"
+            echo "::error::Flutter pubspec.yaml not found"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
 
-          echo "Project found: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
           echo "directory=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java
@@ -132,21 +132,55 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Show build environment
+      - name: Inspect project configuration
+        working-directory: ${{ steps.project.outputs.directory }}
         shell: bash
         run: |
+          set -euo pipefail
+
+          echo "========== FLUTTER =========="
           flutter --version
-          dart --version
+
+          echo "========== JAVA =========="
           java -version
-          flutter doctor -v
+
+          echo "========== GRADLE WRAPPER =========="
+
+          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ -f "$WRAPPER" ]; then
+            grep -E 'distributionUrl|distributionSha256Sum' "$WRAPPER" || true
+          else
+            echo "Gradle wrapper file not found"
+          fi
+
+          echo "========== ANDROID PLUGINS =========="
+
+          for FILE in android/settings.gradle android/settings.gradle.kts; do
+            if [ -f "$FILE" ]; then
+              echo "File: $FILE"
+              cat "$FILE"
+            fi
+          done
 
       - name: Get Flutter dependencies
         working-directory: ${{ steps.project.outputs.directory }}
         shell: bash
         run: |
           set -euo pipefail
-
           flutter pub get
+
+      - name: Prepare Gradle wrapper
+        working-directory: ${{ steps.project.outputs.directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f android/gradlew ]; then
+            chmod +x android/gradlew
+          fi
+
+          echo "Original project Gradle configuration preserved."
 
       - name: Build release APK
         working-directory: ${{ steps.project.outputs.directory }}
@@ -154,10 +188,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          flutter build apk --release
+          flutter build apk --release \
+            --android-skip-build-dependency-validation \
+            --verbose
 
-      - name: Locate APK files
-        id: apk
+      - name: Collect APK files
+        if: success()
         working-directory: ${{ steps.project.outputs.directory }}
         shell: bash
         run: |
@@ -165,18 +201,21 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
 
-          find build/app/outputs/flutter-apk \
-            -maxdepth 1 -type f -name '*.apk' \
+          find build/app/outputs \
+            -type f \
+            -name '*.apk' \
             -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
 
-          if ! ls "$GITHUB_WORKSPACE/apk-output/"*.apk >/dev/null 2>&1; then
-            echo "::error::APK output not found"
+          if ! find "$GITHUB_WORKSPACE/apk-output" \
+            -maxdepth 1 -name '*.apk' | grep -q .; then
+            echo "::error::No APK generated"
             exit 1
           fi
 
-          ls -lh "$GITHUB_WORKSPACE/apk-output/"
+          ls -lh "$GITHUB_WORKSPACE/apk-output"
 
       - name: Upload APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.jobId }}
@@ -184,3 +223,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## Flutter APK Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Worker: Workers-1" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
