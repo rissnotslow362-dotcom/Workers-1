@@ -1,77 +1,173 @@
-name: 'Flutter Build and Publish APK'
-description: 'Build a Flutter Android APK and upload it as a workflow artifact.'
-author: 'Sayan Biswas'
 
-branding:
-  icon: 'package'
-  color: 'blue'
+name: Build Flutter APK
 
-inputs:
-  flutter-version:
-    description: 'Flutter version to install (e.g. 3.24.3). Leave empty for the latest on the chosen channel.'
-    required: false
-    default: ''
-  flutter-channel:
-    description: 'Flutter channel: stable, beta, or master.'
-    required: false
-    default: 'stable'
-  java-version:
-    description: 'Java version to set up via Temurin.'
-    required: false
-    default: '17'
-  build-args:
-    description: 'Arguments passed to `flutter build`.'
-    required: false
-    default: 'apk --split-per-abi'
-  artifact-name:
-    description: 'Name for the uploaded artifact.'
-    required: false
-    default: 'flutter-apk'
-  working-directory:
-    description: 'Path to the Flutter project root.'
-    required: false
-    default: '.'
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: Build job ID
+        required: true
+        type: string
+      userId:
+        description: Telegram user ID
+        required: true
+        type: string
+      payload:
+        description: Build payload JSON
+        required: true
+        type: string
 
-outputs:
-  apk-path:
-    description: 'Directory containing the built APKs.'
-    value: ${{ steps.build.outputs.apk-path }}
+permissions:
+  contents: read
 
-runs:
-  using: 'composite'
-  steps:
-    - name: Set up Java
-      uses: actions/setup-java@v4
-      with:
-        java-version: ${{ inputs.java-version }}
-        distribution: temurin
+jobs:
+  build:
+    name: Build Flutter APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: ${{ inputs.flutter-channel }}
-        flutter-version: ${{ inputs.flutter-version }}
-        cache: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Verify Flutter installation
-      shell: bash
-      run: flutter doctor -v
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-    - name: Get packages
-      shell: bash
-      working-directory: ${{ inputs.working-directory }}
-      run: flutter pub get
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.5"
+          channel: stable
+          cache: true
 
-    - name: Build
-      id: build
-      shell: bash
-      working-directory: ${{ inputs.working-directory }}
-      run: |
-        flutter build ${{ inputs.build-args }}
-        echo "apk-path=${{ inputs.working-directory }}/build/app/outputs/flutter-apk/" >> "$GITHUB_OUTPUT"
+      - name: Prepare project
+        id: prepare
+        shell: bash
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
 
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: ${{ inputs.artifact-name }}
-        path: ${{ steps.build.outputs.apk-path }}
+          mkdir -p "$GITHUB_WORKSPACE/flutter-project"
+
+          ZIP_URL=$(echo "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
+          WEBSITE_URL=$(echo "$PAYLOAD" | jq -r '.url // .websiteUrl // .webUrl // empty')
+          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // "release"')
+          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // "My App"')
+
+          if [ -n "$ZIP_URL" ]; then
+            echo "ZIP project detected."
+
+            curl -fL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "$ZIP_URL" \
+              -o "$RUNNER_TEMP/project.zip"
+
+            unzip -q "$RUNNER_TEMP/project.zip" \
+              -d "$GITHUB_WORKSPACE/flutter-project"
+
+            PUBSPEC=$(find "$GITHUB_WORKSPACE/flutter-project" \
+              -name pubspec.yaml -type f -print -quit)
+
+            if [ -z "$PUBSPEC" ]; then
+              echo "ERROR: pubspec.yaml not found in ZIP."
+              exit 1
+            fi
+
+            PROJECT_DIR=$(dirname "$PUBSPEC")
+
+          elif [ -n "$WEBSITE_URL" ]; then
+            echo "Website URL detected: $WEBSITE_URL"
+
+            PROJECT_DIR="$GITHUB_WORKSPACE/flutter-project"
+
+            PROJECT_NAME=$(echo "$APP_NAME" \
+              | tr '[:upper:]' '[:lower:]' \
+              | sed 's/[^a-z0-9_]/_/g')
+
+            flutter create \
+              --platforms=android \
+              --project-name="$PROJECT_NAME" \
+              "$PROJECT_DIR"
+
+            cd "$PROJECT_DIR"
+
+            flutter pub add webview_flutter
+
+            cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() {
+            runApp(const MyApp());
+          }
+
+          class MyApp extends StatelessWidget {
+            const MyApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              final controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..loadRequest(Uri.parse(const String.fromEnvironment('WEB_URL')));
+
+              return MaterialApp(
+                debugShowCheckedModeBanner: false,
+                home: Scaffold(
+                  body: SafeArea(
+                    child: WebViewWidget(controller: controller),
+                  ),
+                ),
+              );
+            }
+          }
+          DART
+
+            sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' \
+              android/app/src/main/AndroidManifest.xml
+
+            echo "website_url=$WEBSITE_URL" >> "$GITHUB_OUTPUT"
+
+          else
+            echo "ERROR: No ZIP asset URL or website URL found in payload."
+            echo "Payload: $PAYLOAD"
+            exit 1
+          fi
+
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            BUILD_ARGS="apk --debug"
+          else
+            BUILD_ARGS="apk --release"
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "build_args=$BUILD_ARGS" >> "$GITHUB_OUTPUT"
+
+      - name: Configure website URL
+        if: steps.prepare.outputs.website_url != ''
+        shell: bash
+        env:
+          WEBSITE_URL: ${{ steps.prepare.outputs.website_url }}
+        run: |
+          set -e
+          cd "${{ steps.prepare.outputs.project_dir }}"
+
+          sed -i \
+            "s|Uri.parse(const String.fromEnvironment('WEB_URL'))|Uri.parse('${WEBSITE_URL}')|" \
+            lib/main.dart
+
+      - name: Build APK using Flutter action
+        id: flutter-build
+        uses: ./.github/actions/flutter-build
+        with:
+          flutter-version: "3.24.5"
+          flutter-channel: stable
+          java-version: "17"
+          build-args: ${{ steps.prepare.outputs.build_args }}
+          artifact-name: apk-${{ inputs.jobId }}
+          working-directory: ${{ steps.prepare.outputs.project_dir }}
