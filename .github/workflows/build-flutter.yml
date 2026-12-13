@@ -1,8 +1,6 @@
 
 name: Build Flutter APK
 
-run-name: Build ${{ inputs.jobId }}
-
 on:
   workflow_dispatch:
     inputs:
@@ -21,110 +19,26 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
-  group: flutter-build-${{ inputs.jobId }}
+  group: flutter-build-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Universal Flutter APK Builder
+    name: Build Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - name: Prepare environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y unzip jq curl zip
-
-      - name: Parse build payload
-        id: payload
-        shell: bash
-        env:
-          PAYLOAD: ${{ inputs.payload }}
-        run: |
-          set -euo pipefail
-
-          echo "$PAYLOAD" | jq -e 'type == "object"' >/dev/null
-
-          URL=$(echo "$PAYLOAD" | jq -r '
-            .zipAssetUrl //
-            .zipUrl //
-            .zip_url //
-            .downloadUrl //
-            .download_url //
-            .sourceUrl //
-            .source_url //
-            empty
-          ')
-
-          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
-            echo "::error::ZIP URL not found in payload"
-            exit 1
-          fi
-
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
-
-      - name: Download source ZIP
-        shell: bash
-        env:
-          SOURCE_URL: ${{ steps.payload.outputs.url }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-
-          mkdir -p source/extracted
-
-          if [[ "$SOURCE_URL" == *"/releases/assets/"* ]]; then
-            curl -fL --retry 3 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/octet-stream" \
-              "$SOURCE_URL" -o source/source.zip
-          else
-            curl -fL --retry 3 \
-              "$SOURCE_URL" -o source/source.zip
-          fi
-
-          unzip -t source/source.zip
-          unzip -q source/source.zip -d source/extracted
-
-      - name: Detect Flutter project
-        id: project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ROOT="$GITHUB_WORKSPACE/source/extracted"
-
-          PUBSPEC=$(find "$ROOT" \
-            -type f \
-            -name pubspec.yaml \
-            -not -path '*/.dart_tool/*' \
-            -not -path '*/build/*' \
-            | awk '{ print length($0), $0 }' \
-            | sort -n \
-            | head -n 1 \
-            | cut -d' ' -f2-)
-
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::Flutter pubspec.yaml not found"
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$PUBSPEC")
-
-          echo "Project: $PROJECT_DIR"
-          echo "directory=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -132,103 +46,108 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Inspect project configuration
-        working-directory: ${{ steps.project.outputs.directory }}
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Prepare build payload
+        shell: bash
+        env:
+          BUILD_PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p source/extracted
+
+          echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
+
+          echo "Payload received."
+
+      - name: Locate Flutter project
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "========== FLUTTER =========="
-          flutter --version
+          PROJECT="source/extracted"
 
-          echo "========== JAVA =========="
-          java -version
-
-          echo "========== GRADLE WRAPPER =========="
-
-          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
-
-          if [ -f "$WRAPPER" ]; then
-            grep -E 'distributionUrl|distributionSha256Sum' "$WRAPPER" || true
-          else
-            echo "Gradle wrapper file not found"
-          fi
-
-          echo "========== ANDROID PLUGINS =========="
-
-          for FILE in android/settings.gradle android/settings.gradle.kts; do
-            if [ -f "$FILE" ]; then
-              echo "File: $FILE"
-              cat "$FILE"
-            fi
-          done
-
-      - name: Get Flutter dependencies
-        working-directory: ${{ steps.project.outputs.directory }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          flutter pub get
-
-      - name: Prepare Gradle wrapper
-        working-directory: ${{ steps.project.outputs.directory }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-          fi
-
-          echo "Original project Gradle configuration preserved."
-
-      - name: Build release APK
-        working-directory: ${{ steps.project.outputs.directory }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          flutter build apk --release \
-            --android-skip-build-dependency-validation \
-            --verbose
-
-      - name: Collect APK files
-        if: success()
-        working-directory: ${{ steps.project.outputs.directory }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$GITHUB_WORKSPACE/apk-output"
-
-          find build/app/outputs \
-            -type f \
-            -name '*.apk' \
-            -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
-
-          if ! find "$GITHUB_WORKSPACE/apk-output" \
-            -maxdepth 1 -name '*.apk' | grep -q .; then
-            echo "::error::No APK generated"
+          if [ ! -f "$PROJECT/pubspec.yaml" ]; then
+            echo "::error::Flutter pubspec.yaml not found"
             exit 1
           fi
 
-          ls -lh "$GITHUB_WORKSPACE/apk-output"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
 
-      - name: Upload APK artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk-${{ inputs.jobId }}
-          path: apk-output/*.apk
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-
-      - name: Build summary
-        if: always()
+      - name: Get Flutter dependencies
+        working-directory: source/extracted
         shell: bash
         run: |
-          echo "## Flutter APK Build" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Worker: Workers-1" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Build status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+
+          for attempt in 1 2 3; do
+            echo "Flutter pub get attempt $attempt"
+
+            if flutter pub get; then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+
+            sleep 15
+          done
+
+      - name: Configure Gradle network retry
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GRADLE_DIR="$HOME/.gradle"
+          mkdir -p "$GRADLE_DIR"
+
+          cat >> "$GRADLE_DIR/gradle.properties" <<'EOF'
+          org.gradle.daemon=false
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -Dfile.encoding=UTF-8
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
+          systemProp.org.gradle.internal.repository.max.retries=5
+          systemProp.org.gradle.internal.repository.initial.backoff=500
+          EOF
+
+      - name: Build release APK
+        working-directory: source/extracted
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in 1 2 3; do
+            echo "Release build attempt $attempt"
+
+            if flutter build apk --release --no-pub -v; then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Release APK build failed after 3 attempts"
+              exit 1
+            fi
+
+            echo "Waiting before retry..."
+            sleep 20
+          done
+
+          if [ ! -f build/app/outputs/flutter-apk/app-release.apk ]; then
+            echo "::error::APK output not found"
+            exit 1
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-${{ github.run_id }}
+          path: source/extracted/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
