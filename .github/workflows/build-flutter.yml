@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: flutter-build-${{ github.run_id }}
@@ -26,12 +27,12 @@ concurrency:
 
 jobs:
   build:
-    name: Build Release APK
+    name: Universal Flutter APK Builder
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -44,13 +45,17 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: "3.35.7"
           cache: true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
+
+      - name: Check Build Environment
+        run: |
+          set -euo pipefail
+          flutter --version
+          dart --version
+          java -version
 
       - name: Download Flutter Project
         shell: bash
@@ -60,50 +65,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "$BUILD_PAYLOAD" > /tmp/build-payload.json
+          echo "$BUILD_PAYLOAD" > /tmp/payload.json
 
           ZIP_URL=$(jq -r \
             '.zipAssetUrl // .zip_url // .zipUrl // empty' \
-            /tmp/build-payload.json)
+            /tmp/payload.json)
 
           if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-            echo "::error::ZIP URL missing from payload"
+            echo "::error::Missing project ZIP URL"
             exit 1
           fi
 
           mkdir -p project
 
-          echo "Downloading project archive..."
+          CURL_ARGS=(
+            -sS -L
+            --retry 3
+            --retry-all-errors
+            --retry-delay 5
+            --connect-timeout 30
+            --max-time 600
+          )
 
-          HTTP_CODE=$(curl -sS -L \
-            --retry 3 \
-            --retry-all-errors \
-            --retry-delay 5 \
-            --connect-timeout 30 \
-            --max-time 600 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
+          case "$ZIP_URL" in
+            https://api.github.com/*|https://github.com/*)
+              CURL_ARGS+=(
+                -H "Authorization: Bearer $GH_TOKEN"
+                -H "Accept: application/octet-stream"
+              )
+              ;;
+          esac
+
+          HTTP_CODE=$(curl "${CURL_ARGS[@]}" \
             -o project.zip \
             -w "%{http_code}" \
             "$ZIP_URL")
 
           echo "HTTP status: $HTTP_CODE"
-          echo "Downloaded size: $(stat -c%s project.zip) bytes"
 
           if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Download returned HTTP $HTTP_CODE"
-            head -c 2000 project.zip
+            echo "::error::Project download failed"
+            head -c 2000 project.zip || true
             exit 1
           fi
 
           if ! unzip -tq project.zip; then
-            echo "::error::Downloaded response is not a valid ZIP"
+            echo "::error::Invalid project ZIP"
             exit 1
           fi
 
           unzip -q project.zip -d project
 
-          echo "Project extraction successful."
+          echo "Project downloaded successfully"
 
       - name: Locate Flutter Project
         shell: bash
@@ -118,7 +131,7 @@ jobs:
             | head -n 1 || true)
 
           if [ -z "$PUBSPEC" ]; then
-            echo "::error::Flutter pubspec.yaml not found"
+            echo "::error::pubspec.yaml not found"
             find project -maxdepth 5 -type f | head -100
             exit 1
           fi
@@ -127,7 +140,7 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Flutter project found: $PROJECT_DIR"
+          echo "Flutter project: $PROJECT_DIR"
 
       - name: Get Flutter Dependencies
         shell: bash
@@ -137,68 +150,19 @@ jobs:
           cd "$PROJECT_DIR"
 
           for attempt in 1 2 3; do
-            echo "Flutter pub get attempt $attempt"
+            echo "Pub get attempt $attempt"
 
             if flutter pub get; then
               exit 0
             fi
 
             if [ "$attempt" -eq 3 ]; then
-              echo "::error::Flutter dependency installation failed"
+              echo "::error::Flutter dependencies failed"
               exit 1
             fi
 
-            echo "Waiting 30 seconds before retry..."
-            sleep 30
+            sleep 15
           done
-
-      - name: Configure Gradle Network
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$HOME/.gradle"
-
-          cat > "$HOME/.gradle/gradle.properties" <<'EOF'
-          org.gradle.daemon=false
-          org.gradle.parallel=true
-          org.gradle.caching=true
-          org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -Dfile.encoding=UTF-8
-          systemProp.org.gradle.internal.http.connectionTimeout=120000
-          systemProp.org.gradle.internal.http.socketTimeout=120000
-          systemProp.org.gradle.internal.repository.max.retries=5
-          systemProp.org.gradle.internal.repository.initial.backoff=1000
-          EOF
-
-      - name: Inspect Android Gradle Configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          echo "========== FLUTTER VERSION =========="
-          flutter --version
-
-          echo "========== GRADLE WRAPPER =========="
-
-          if [ ! -f android/gradle/wrapper/gradle-wrapper.properties ]; then
-            echo "::error::Gradle wrapper properties not found"
-            exit 1
-          fi
-
-          cat android/gradle/wrapper/gradle-wrapper.properties
-
-          echo "========== ANDROID PLUGIN CONFIGURATION =========="
-
-          grep -RnE \
-            'com.android.application|com.android.library|com.android.tools.build:gradle|org.jetbrains.kotlin.android' \
-            android \
-            --include="*.gradle" \
-            --include="*.gradle.kts" \
-            --include="*.toml" || true
-
-          echo "Project Android versions will be preserved."
 
       - name: Build Release APK
         shell: bash
@@ -207,60 +171,42 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          echo "========== FLUTTER INFO =========="
-          flutter --version
-
-          echo "========== JAVA INFO =========="
-          java -version
-
-          echo "========== GRADLE CONFIGURATION =========="
-          cat android/gradle/wrapper/gradle-wrapper.properties
-
           BUILD_SUCCESS=false
 
           for attempt in 1 2 3; do
-            echo "======================================"
-            echo "APK BUILD ATTEMPT $attempt"
-            echo "======================================"
+            echo "========== BUILD ATTEMPT $attempt =========="
 
             if flutter build apk \
               --release \
-              --no-pub \
-              -v 2>&1 | tee "/tmp/flutter-build-$attempt.log"; then
+              --android-skip-build-dependency-validation \
+              -v 2>&1 | tee "/tmp/build-$attempt.log"; then
 
               BUILD_SUCCESS=true
               break
-
-            else
-              echo "Build attempt $attempt failed."
-
-              echo "========== ACTUAL ERROR =========="
-
-              grep -n -A 12 -B 8 -E \
-                "What went wrong:|Where:|Caused by:|FAILURE:|Could not|Error:|e: file://" \
-                "/tmp/flutter-build-$attempt.log" \
-                | tail -200 || true
             fi
 
-            if [ "$attempt" -eq 1 ]; then
-              echo "Waiting 90 seconds before retry..."
-              sleep 90
-            elif [ "$attempt" -eq 2 ]; then
-              echo "Waiting 180 seconds before final retry..."
-              sleep 180
+            echo "Build attempt $attempt failed"
+
+            grep -n -A 8 -B 5 -E \
+              "What went wrong:|Where:|Caused by:|FAILURE:|Could not|Error:" \
+              "/tmp/build-$attempt.log" \
+              | tail -150 || true
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 20
             fi
           done
 
           if [ "$BUILD_SUCCESS" != "true" ]; then
-            echo "::error::APK build failed after 3 attempts"
+            echo "::error::APK build failed"
             exit 1
           fi
 
-          APK="build/app/outputs/flutter-apk/app-release.apk"
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "::error::Release APK not found"
-            find build -type f -name "*.apk" || true
+            echo "::error::APK output not found"
+            find "$PROJECT_DIR/build" -name "*.apk" -type f || true
             exit 1
           fi
 
@@ -268,7 +214,7 @@ jobs:
 
           cp "$APK" "$GITHUB_WORKSPACE/output/app-release.apk"
 
-          echo "APK successfully generated."
+          echo "APK successfully built"
           ls -lh "$GITHUB_WORKSPACE/output/app-release.apk"
 
       - name: Upload APK Artifact
@@ -278,3 +224,13 @@ jobs:
           path: output/app-release.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Build Summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## Flutter APK Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Telegram User: ${{ inputs.userId }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
