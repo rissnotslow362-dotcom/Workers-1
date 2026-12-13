@@ -44,7 +44,7 @@ jobs:
           ZIP_URL=$(echo "$PAYLOAD" | jq -r '.assetApiUrl // .zipAssetUrl // empty')
 
           if [ -z "$ZIP_URL" ]; then
-            echo "ERROR: ZIP URL not found!"
+            echo "ZIP URL tidak ditemukan!"
             exit 1
           fi
 
@@ -55,36 +55,40 @@ jobs:
             -o project.zip
 
           test -s project.zip
-          file project.zip
+          unzip -t project.zip
 
       - name: Extract Project ZIP
         run: |
           set -e
 
-          unzip -t project.zip
           mkdir -p project
           unzip -q project.zip -d project
 
           PUBSPEC=$(find project -name pubspec.yaml -print -quit)
 
           if [ -z "$PUBSPEC" ]; then
-            echo "ERROR: pubspec.yaml not found!"
+            echo "pubspec.yaml tidak ditemukan!"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PUBSPEC")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Flutter project detected: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
-      - name: Setup Flutter
+      - name: Setup Flutter 3.24.5
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: '3.24.5'
           cache: true
 
       - name: Flutter Doctor
         run: flutter doctor -v
+
+      - name: Check Gradle Version
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          grep 'gradle-8.7-' android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Dependencies
         working-directory: ${{ env.PROJECT_DIR }}
@@ -92,15 +96,19 @@ jobs:
 
       - name: Build Release APK
         working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          flutter build apk --release \
-            --android-skip-build-dependency-validation
+        run: flutter build apk --release
 
       - name: Verify APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          test -f build/app/outputs/flutter-apk/app-release.apk
-          ls -lh build/app/outputs/flutter-apk/app-release.apk
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK tidak ditemukan!"
+            exit 1
+          fi
+
+          ls -lh "$APK"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
