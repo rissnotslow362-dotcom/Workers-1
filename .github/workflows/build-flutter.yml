@@ -53,33 +53,30 @@ jobs:
       - name: Configure Android SDK
         shell: bash
         run: |
-          set -euo pipefail
+          set -e
 
-          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "Checking Android SDK..."
 
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -f "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-              -name sdkmanager -type f | head -n 1)"
-          fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
-            echo "Android sdkmanager not found"
+          if [ -z "$ANDROID_HOME" ]; then
+            echo "ANDROID_HOME is not configured"
             exit 1
           fi
 
-          yes | "$SDKMANAGER" --licenses || true
+          if [ ! -d "$ANDROID_HOME" ]; then
+            echo "Android SDK directory not found"
+            exit 1
+          fi
 
-          "$SDKMANAGER" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
+          echo "Android SDK: $ANDROID_HOME"
 
-          yes | "$SDKMANAGER" --licenses
+          echo "Accepting Android licenses..."
+
+          yes | flutter doctor --android-licenses
+
+          echo "Android licenses accepted"
 
       - name: Flutter Doctor
-        run: flutter doctor -v || true
+        run: flutter doctor -v
 
       - name: Read Build Payload
         id: payload
@@ -159,8 +156,7 @@ jobs:
 
       - name: Flutter Pub Get
         working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          flutter pub get
+        run: flutter pub get
 
       - name: Build Flutter APK
         working-directory: ${{ steps.find.outputs.dir }}
