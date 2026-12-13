@@ -33,15 +33,14 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Validate payload
         id: data
@@ -62,16 +61,17 @@ jobs:
           fi
 
           if [[ ! "$ZIP_URL" =~ ^https://api\.github\.com/repos/ ]]; then
-            echo "ERROR: URL ZIP tidak valid."
+            echo "ERROR: URL ZIP GitHub tidak valid."
             exit 1
           fi
 
           echo "zip_url=$ZIP_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Download project ZIP
+      - name: Download Android ZIP
         env:
           ZIP_URL: ${{ steps.data.outputs.zip_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -83,54 +83,63 @@ jobs:
             "$ZIP_URL" \
             --output project.zip
 
-          test -s project.zip
+          if [ ! -s project.zip ]; then
+            echo "ERROR: ZIP kosong."
+            exit 1
+          fi
+
+          ls -lh project.zip
 
       - name: Extract Android project
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir extracted project
+          mkdir -p extracted project
 
           unzip -q project.zip -d extracted
 
-          GRADLE_FILE=$(find extracted \
+          ROOT_FILE=$(find extracted \
             -maxdepth 8 \
             -type f \
-            \( -name build.gradle -o -name build.gradle.kts \) \
-            -print |
-            while read -r file; do
-              if grep -Eq 'com\.android\.application|com\.android\.tools\.build:gradle' "$file"; then
-                echo "$file"
-                break
-              fi
-            done)
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -print -quit)
 
-          if [ -z "$GRADLE_FILE" ]; then
-            echo "ERROR: Android Gradle project tidak ditemukan."
+          if [ -z "$ROOT_FILE" ]; then
+            ROOT_FILE=$(find extracted \
+              -maxdepth 8 \
+              -type f \
+              -name gradlew \
+              -print -quit)
+          fi
+
+          if [ -z "$ROOT_FILE" ]; then
+            echo "ERROR: Root project Gradle tidak ditemukan."
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          PROJECT_DIR=$(dirname "$ROOT_FILE")
 
           cp -a "$PROJECT_DIR"/. project/
 
           if [ ! -f project/gradlew ]; then
-            echo "ERROR: gradlew tidak ditemukan."
+            echo "ERROR: Gradle Wrapper (gradlew) tidak ditemukan."
             exit 1
           fi
 
           chmod +x project/gradlew
 
-      - name: Build Android APK
+          echo "Android project extracted successfully."
+
+      - name: Build Android Release APK
         working-directory: project
+        shell: bash
         run: |
           set -euo pipefail
 
           ./gradlew --no-daemon --stacktrace assembleRelease
 
       - name: Find and verify APK
-        id: apk
         shell: bash
         run: |
           set -euo pipefail
@@ -147,6 +156,7 @@ jobs:
           fi
 
           mkdir -p output
+
           cp "$APK" output/app-release.apk
 
           ls -lh output/app-release.apk
