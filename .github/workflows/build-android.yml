@@ -1,6 +1,8 @@
 
 name: Web to APK Build
 
+run-name: Build ${{ inputs.jobId }}
+
 "on":
   workflow_dispatch:
     inputs:
@@ -43,18 +45,16 @@ jobs:
 
           echo "$PAYLOAD" | jq -e 'type == "object"' >/dev/null
 
-          WEB_URL=$(echo "$PAYLOAD" | jq -r '.web_url // .webUrl // .url // empty')
-          APP_NAME=$(echo "$PAYLOAD" | jq -r '.app_name // .appName // .name // "Web2APK"')
-          ICON_URL=$(echo "$PAYLOAD" | jq -r '.icon_url // .iconUrl // empty')
+          WEB_URL=$(echo "$PAYLOAD" | jq -r '.url // .web_url // .webUrl // empty')
+          APP_NAME=$(echo "$PAYLOAD" | jq -r '.appName // .app_name // .name // "Web2APK"')
 
           if [[ ! "$WEB_URL" =~ ^https?:// ]]; then
-            echo "::error::URL website tidak valid atau tidak ditemukan dalam payload."
+            echo "::error::URL website tidak valid atau tidak ditemukan."
             exit 1
           fi
 
           echo "web_url=$WEB_URL" >> "$GITHUB_OUTPUT"
           echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
-          echo "icon_url=$ICON_URL" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -74,6 +74,22 @@ jobs:
       - name: Add WebView dependency
         working-directory: webapp
         run: flutter pub add webview_flutter
+
+      - name: Configure Android internet permission
+        working-directory: webapp
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text(encoding="utf-8")
+          permission = '<uses-permission android:name="android.permission.INTERNET"/>'
+
+          if permission not in s:
+              s = s.replace("<application", permission + "\n    <application", 1)
+
+          p.write_text(s, encoding="utf-8")
+          PY
 
       - name: Create WebView application
         working-directory: webapp
@@ -98,6 +114,7 @@ jobs:
               return MaterialApp(
                 title: appName,
                 debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true),
                 home: const WebScreen(),
               );
             }
@@ -118,6 +135,13 @@ jobs:
               super.initState();
               controller = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onWebResourceError: (error) {
+                      debugPrint('WebView error: ${error.description}');
+                    },
+                  ),
+                )
                 ..loadRequest(Uri.parse(webUrl));
             }
 
@@ -138,47 +162,28 @@ jobs:
           APP_NAME: ${{ steps.data.outputs.app_name }}
         run: |
           python3 - <<'PY'
-          import os, re
+          import os
+          import re
           from xml.sax.saxutils import escape
 
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, encoding="utf-8") as f:
+          p = "android/app/src/main/AndroidManifest.xml"
+          with open(p, encoding="utf-8") as f:
               content = f.read()
 
+          label = escape(os.environ["APP_NAME"])
           content, count = re.subn(
               r'android:label="[^"]*"',
-              'android:label="' + escape(os.environ["APP_NAME"]) + '"',
+              'android:label="' + label + '"',
               content,
               count=1
           )
 
           if count == 0:
-              raise SystemExit("Android label tidak ditemukan")
+              raise SystemExit("Android application label tidak ditemukan")
 
-          with open(path, "w", encoding="utf-8") as f:
+          with open(p, "w", encoding="utf-8") as f:
               f.write(content)
           PY
-
-      - name: Download optional icon
-        if: ${{ steps.data.outputs.icon_url != '' }}
-        working-directory: webapp
-        env:
-          ICON_URL: ${{ steps.data.outputs.icon_url }}
-        run: |
-          set -euo pipefail
-          mkdir -p assets/icon
-          curl -fL --retry 3 "$ICON_URL" -o assets/icon/icon.png
-          flutter pub add --dev flutter_launcher_icons
-
-          cat >> pubspec.yaml <<'EOF'
-
-          flutter_launcher_icons:
-            android: true
-            ios: false
-            image_path: assets/icon/icon.png
-          EOF
-
-          dart run flutter_launcher_icons
 
       - name: Flutter pub get
         working-directory: webapp
