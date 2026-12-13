@@ -78,6 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           flutter --version
           dart --version
           java -version
@@ -151,6 +152,50 @@ jobs:
 
           echo "Flutter project: $PROJECT_DIR"
 
+      - name: Fix Gradle Wrapper Version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ ! -f "$WRAPPER" ]; then
+            echo "::error::Gradle wrapper properties not found"
+            exit 1
+          fi
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+
+          text = wrapper.read_text()
+
+          url = (
+              "distributionUrl=https\\://services.gradle.org/"
+              "distributions/gradle-9.3.1-all.zip"
+          )
+
+          if re.search(r'(?m)^distributionUrl=.*$', text):
+              text = re.sub(
+                  r'(?m)^distributionUrl=.*$',
+                  lambda _: url,
+                  text
+              )
+          else:
+              text += "\n" + url + "\n"
+
+          wrapper.write_text(text)
+
+          print("Gradle Wrapper updated to 9.3.1")
+          print(url)
+          PY
+
+          cat "$WRAPPER"
+
       - name: Configure Maven Central Mirror
         shell: bash
         run: |
@@ -163,6 +208,7 @@ jobs:
           import re
 
           root = Path("android")
+
           mirror = (
               'maven { url = uri('
               '"https://maven-central.storage-download.googleapis.com/maven2") }'
@@ -170,23 +216,24 @@ jobs:
 
           count = 0
 
-          for path in (
+          files = (
               list(root.rglob("settings.gradle")) +
               list(root.rglob("settings.gradle.kts")) +
               list(root.rglob("build.gradle")) +
               list(root.rglob("build.gradle.kts"))
-          ):
-              original = path.read_text(errors="ignore")
+          )
 
-              pattern = r'(?m)^([ \t]*)mavenCentral\s*\(\s*\)'
+          for path in files:
+              original = path.read_text(errors="ignore")
 
               if "maven-central.storage-download.googleapis.com" in original:
                   continue
 
               updated, replacements = re.subn(
-                  pattern,
-                  lambda match: match.group(1) + mirror + "\n" +
-                                match.group(0),
+                  r'(?m)^([ \t]*)mavenCentral\s*\(\s*\)',
+                  lambda m: (
+                      m.group(1) + mirror + "\n" + m.group(0)
+                  ),
                   original
               )
 
@@ -195,7 +242,7 @@ jobs:
                   count += replacements
                   print("Mirror added:", path)
 
-          print("Total Maven Central mirror entries:", count)
+          print("Total mirror entries:", count)
           PY
 
       - name: Cache Gradle Dependencies
@@ -301,5 +348,6 @@ jobs:
             echo "- Job ID: ${{ inputs.jobId }}"
             echo "- Telegram User: ${{ inputs.userId }}"
             echo "- Flutter: 3.50.1"
+            echo "- Gradle: 9.3.1"
             echo "- Status: ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
