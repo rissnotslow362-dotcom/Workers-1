@@ -23,6 +23,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,16 +37,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # Tidak menggunakan android-actions/setup-android
+      # agar tidak terjadi prompt lisensi dari action tersebut.
 
-      - name: Accept Android Licenses
+      - name: Locate Android SDK Manager
         run: |
-          yes | sdkmanager --licenses || true
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          echo "Android SDK Manager ditemukan."
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          echo "License acceptance process completed."
 
       - name: Install Android SDK
         run: |
-          sdkmanager --install \
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
@@ -131,12 +145,9 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
-          url = os.environ["WEBSITE_URL"].strip()
-          name = os.environ["APP_NAME"].strip()
-
           root = ET.Element("resources")
-          ET.SubElement(root, "string", name="app_name").text = name
-          ET.SubElement(root, "string", name="start_url").text = url
+          ET.SubElement(root, "string", name="app_name").text = os.environ["APP_NAME"].strip()
+          ET.SubElement(root, "string", name="start_url").text = os.environ["WEBSITE_URL"].strip()
 
           ET.indent(root)
           ET.ElementTree(root).write(
@@ -224,14 +235,6 @@ jobs:
                       webView.goBack();
                   } else {
                       super.onBackPressed();
-                  }
-              }
-
-              @Override
-              protected void onSaveInstanceState(Bundle outState) {
-                  super.onSaveInstanceState(outState);
-                  if (webView != null) {
-                      webView.saveState(outState);
                   }
               }
 
