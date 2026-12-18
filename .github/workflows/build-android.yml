@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       website_url:
-        description: "URL website yang ingin dijadikan APK"
+        description: "URL website"
         required: true
         type: string
       app_name:
@@ -21,9 +21,12 @@ jobs:
   build:
     name: Build Website to APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
@@ -33,10 +36,16 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android Licenses
+        run: |
+          yes | sdkmanager --licenses || true
+
       - name: Install Android SDK
         run: |
-          sdkmanager "platforms;android-35"
-          sdkmanager "build-tools;35.0.0"
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Validate Inputs
         env:
@@ -49,14 +58,13 @@ jobs:
 
           url = os.environ["WEBSITE_URL"].strip()
           name = os.environ["APP_NAME"].strip()
-
           parsed = urlparse(url)
 
           if parsed.scheme not in ("http", "https") or not parsed.hostname:
-              raise SystemExit("URL harus menggunakan HTTP atau HTTPS yang valid.")
+              raise SystemExit("Invalid website URL")
 
           if not name:
-              raise SystemExit("Nama aplikasi tidak boleh kosong.")
+              raise SystemExit("App name is empty")
 
           print("Website:", url)
           print("App:", name)
@@ -121,24 +129,28 @@ jobs:
 
           python3 - <<'PY'
           import os
-          from xml.sax.saxutils import escape
+          import xml.etree.ElementTree as ET
 
-          url = escape(os.environ["WEBSITE_URL"].strip())
-          name = escape(os.environ["APP_NAME"].strip())
+          url = os.environ["WEBSITE_URL"].strip()
+          name = os.environ["APP_NAME"].strip()
 
-          with open("app/src/main/res/values/strings.xml", "w") as f:
-              f.write(f'''<?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">{name}</string>
-              <string name="start_url">{url}</string>
-          </resources>
-          ''')
+          root = ET.Element("resources")
+          ET.SubElement(root, "string", name="app_name").text = name
+          ET.SubElement(root, "string", name="start_url").text = url
+
+          ET.indent(root)
+          ET.ElementTree(root).write(
+              "app/src/main/res/values/strings.xml",
+              encoding="utf-8",
+              xml_declaration=True
+          )
           PY
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
+
+              <uses-permission android:name="android.permission.INTERNET"/>
 
               <application
                   android:label="@string/app_name"
@@ -148,11 +160,14 @@ jobs:
 
                   <activity
                       android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
                       android:exported="true">
+
                       <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
+
                   </activity>
               </application>
           </manifest>
@@ -167,8 +182,6 @@ jobs:
           import android.webkit.WebViewClient;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
-          import android.webkit.WebResourceRequest;
-          import android.graphics.Bitmap;
 
           public class MainActivity extends Activity {
 
@@ -247,7 +260,8 @@ jobs:
           mkdir -p output
           SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-')
           SAFE_NAME=${SAFE_NAME:-WebToAPK}
-          cp app/build/outputs/apk/debug/app-debug.apk "output/${SAFE_NAME}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "output/${SAFE_NAME}.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
