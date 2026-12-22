@@ -31,10 +31,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Download Project ZIP
-        env:
-          PAYLOAD: ${{ inputs.payload }}
         run: |
-          URL=$(printf '%s' "$PAYLOAD" | jq -r '.zipAssetUrl')
+          URL=$(echo '${{ inputs.payload }}' | jq -r '.zipAssetUrl')
           curl -L \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/octet-stream" \
@@ -93,9 +91,7 @@ jobs:
       
       - name: Fix Fake PNG Icons (actually JPEG)
         run: |
-          if ! command -v convert >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
-          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
           ANDROID_RES="${{ env.PROJECT_ROOT }}/android/app/src/main/res"
           if [ -d "$ANDROID_RES" ]; then
             find "$ANDROID_RES" -iname "*.png" | while read -r f; do
@@ -137,38 +133,25 @@ jobs:
 
       - name: Install NDK and SDK Platforms
         run: |
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            --sdk_root=$ANDROID_HOME "cmdline-tools;latest" 2>&1 | tail -3 || true
 
-          WANTED=(
-            "build-tools;34.0.0" "build-tools;35.0.0" "build-tools;36.0.0"
-            "platforms;android-33" "platforms;android-34"
-            "platforms;android-35" "platforms;android-36"
-            "cmake;3.22.1"
-          )
-          # NDK hanya diunduh di awal jika project menyebutnya.
-          # Jika plugin membutuhkannya, Gradle mengunduh otomatis.
-          for NDK in "27.0.12077973" "28.2.13676358"; do
-            if grep -rqF "$NDK" "${{ env.PROJECT_ROOT }}/android" 2>/dev/null; then
-              WANTED+=("ndk;$NDK")
-            fi
-          done
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            --sdk_root=$ANDROID_HOME \
+            "ndk;27.0.12077973" \
+            "ndk;28.2.13676358" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
+            "platforms;android-33" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "cmake;3.22.1" 2>&1 | tail -5 || true
 
-          MISSING=()
-          for PKG in "${WANTED[@]}"; do
-            [ -d "$ANDROID_HOME/${PKG//;//}" ] || MISSING+=("$PKG")
-          done
-
-          if [ ${#MISSING[@]} -gt 0 ]; then
-            echo "Install komponen yang belum ada: ${MISSING[*]}"
-            yes | $SDKM --sdk_root=$ANDROID_HOME "${MISSING[@]}" 2>&1 | tail -5 || true
-          else
-            echo "Semua komponen SDK sudah tersedia di runner"
-          fi
-
-          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
-            yes | $SDKM --sdk_root=$ANDROID_HOME "cmdline-tools;latest" 2>&1 | tail -3 || true
-            yes | $SDKM --sdk_root=$ANDROID_HOME "platforms;android-37" 2>&1 | tail -3 || true
-          fi
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            --sdk_root=$ANDROID_HOME \
+            "platforms;android-37" 2>&1 | tail -3 || true
 
           if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
             for VARIANT in "android-37.0" "android-37.1" "android-37.2-beta1" "android-37.2" "android-37.2-beta2"; do
@@ -349,7 +332,6 @@ jobs:
           )
 
           echo "candidates=$CANDIDATES" >> $GITHUB_OUTPUT
-          echo "primary=${CANDIDATES%% *}" >> $GITHUB_OUTPUT
           echo "FLUTTER_CANDIDATES=$CANDIDATES" >> $GITHUB_ENV
           echo "Selected Flutter versions: $CANDIDATES"
 
@@ -366,32 +348,20 @@ jobs:
           echo "android.useAndroidX=true" >> android/gradle.properties
           sed -i '/android.enableJetifier/d' android/gradle.properties
           echo "android.enableJetifier=true" >> android/gradle.properties
-          sed -i '/org.gradle.caching/d;/org.gradle.parallel/d' android/gradle.properties
-          echo "org.gradle.caching=true" >> android/gradle.properties
-          echo "org.gradle.parallel=true" >> android/gradle.properties
           echo "=== gradle.properties ==="; cat android/gradle.properties
-
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ inputs.userId }}-${{ hashFiles('project/**/*.gradle', 'project/**/*.gradle.kts', 'project/**/pubspec.yaml') }}
-          restore-keys: |
-            gradle-${{ inputs.userId }}-
 
       - name: Setup Initial Flutter and FVM
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ steps.select_versions.outputs.primary }}
+          flutter-version: 3.32.0
           channel: stable
           cache: true
 
       - name: Install FVM for Version Switching
         run: |
           dart pub global activate fvm
-          echo "$HOME/.pub-cache/bin" >> $GITHUB_PATH
+          export PATH="$PATH:$HOME/.pub-cache/bin"
+          fvm releases
 
       - name: GitHub Local Properties Setup
         working-directory: ${{ env.PROJECT_ROOT }}
@@ -736,25 +706,6 @@ jobs:
 
           export PATH="$PATH:$HOME/.pub-cache/bin"
 
-          # Versi Flutter yang sudah dipasang di step setup dipakai langsung,
-          # tanpa diunduh ulang oleh FVM. Versi lain tetap lewat FVM.
-          PRIMARY_VER="${{ steps.select_versions.outputs.primary }}"
-          fvm() {
-            case "$1" in
-              install)
-                [ "$2" = "$PRIMARY_VER" ] && return 0 ;;
-              use)
-                [ "$2" = "$PRIMARY_VER" ] && return 0 ;;
-              flutter)
-                if [ "$FLUTTER_VER" = "$PRIMARY_VER" ]; then
-                  shift
-                  command flutter "$@"
-                  return $?
-                fi ;;
-            esac
-            command fvm "$@"
-          }
-
           refresh_local_properties() {
             GRADLE_KTS_RT="android/app/build.gradle.kts"
             if [ -f "$GRADLE_KTS_RT" ]; then
@@ -766,7 +717,7 @@ jobs:
               sed -i -E 's/^([[:space:]]*)applicationId[[:space:]]+"([^"]+)"$/\1applicationId = "\2"/' "$GRADLE_KTS_RT"
             fi
             find . -name "gradle-wrapper.properties" | while read -r gwf; do
-              sed -i -E 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip#' "$gwf"
+              sed -i -E 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-all.zip#' "$gwf"
             done
             echo "sdk.dir=$ANDROID_SDK_DIR" > android/local.properties
             FLUTTER_ROOT=$(fvm flutter --version --machine 2>/dev/null \
@@ -920,11 +871,7 @@ jobs:
               fvm flutter clean 2>/dev/null || true
             fi
 
-            if grep -q "font_awesome_flutter" pubspec.yaml.orig_backup; then
-              FA_VERSIONS_TO_TRY="10.9.1 10.9.0 10.8.0 10.7.0"
-            else
-              FA_VERSIONS_TO_TRY="ORIGINAL"
-            fi
+            FA_VERSIONS_TO_TRY="10.9.1 10.9.0 10.8.0 10.7.0"
 
             for FA_VER in $FA_VERSIONS_TO_TRY; do
               echo ""
@@ -1118,11 +1065,6 @@ jobs:
               grep -E "^lib/.*Error:" "$BUILD_LOG" | head -15 || echo "(tidak ada error compile Dart spesifik)"
               ERROR_MSG=$(tail -20 "$BUILD_LOG" | grep -E "Error:|FAILURE:" | head -1)
               echo "Error: $ERROR_MSG"
-
-              # Error tidak terkait font_awesome: ganti versi FA tidak akan membantu
-              if ! grep -qE "(font_awesome|FontAwesome|IconData).*(Error|error)|(Error|error).*(font_awesome|FontAwesome|IconData)|depends on font_awesome" "$BUILD_LOG"; then
-                break
-              fi
             done
 
             if [ "$SUCCESS" = true ]; then
